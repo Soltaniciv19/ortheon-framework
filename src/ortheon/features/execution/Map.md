@@ -2,12 +2,12 @@
 
 ```text
 ortheon public exports
-  -> hosts/sdk/composition.local_runtime
+  -> hosts/sdk/composition.local_runtime or sqlite_runtime
      -> service.OrtheonRuntime
         -> compiler.compile_workflow: immutable definitions -> checked graph
         -> scheduler.next_node: committed ready cursor -> selected node
         -> injected Executor: LocalExecutor invokes the async handler with a deadline
-        -> Core guards + injected RunStore: InMemoryRunStore publishes atomic records
+        -> Core guards + injected RunStore: InMemoryRunStore or SQLiteRunStore
 ```
 
 Core owns shared definitions, schema/JSON boundaries, immutable run/node/attempt
@@ -22,11 +22,13 @@ and next cursor. Terminal success skips unselected pending nodes. Failure marks
 the attempt, node, and run failed and skips remaining pending nodes atomically.
 The scheduler always reads a committed snapshot.
 
-The memory connector compares revisions while holding one process-local lock.
-It validates the entire proposal, builds its checkpoint/events, then publishes
-with a single dictionary replacement. Immutable byte payloads and frozen records
-prevent mutation through returned references. No callbacks run while it holds
-the lock. Complete event history and the latest checkpoint are retained.
+Both connectors check the revision and build the checkpoint and events through
+`commit_records.prepare_commit`. The memory connector publishes with one
+dictionary replacement under a lock. The SQLite connector runs one transaction
+per commit off the event loop. It stores the latest checkpoint in `runs` and
+appends lifecycle rows to `run_events`. The SDK context retains the exclusive
+connection until the runtime has joined owned work. Both stores return immutable
+records and retain the full lifecycle history.
 
 The runtime shields its driver from caller cancellation. A per-run lock serializes
 driver commits with cancellation intent. Intent commits before handler cancellation;
@@ -36,9 +38,14 @@ expiry is distinguished from a handler's own `TimeoutError`.
 
 If persistence rejects a cancellation intent, the runtime still stops owned work
 to avoid leaking tasks, propagates the persistence error, and prevents successful
-completion. The last committed snapshot remains unchanged. If any other commit
-fails, the runtime reports the error and leaves the last committed boundary for
-inspection; there is no recovery API in this slice.
+completion. Failed commits leave the previous boundary visible for inspection.
+
+`resume` reserves the run locally, checks workflow compatibility, and loads the
+latest checkpoint into the same driver. A ready cursor follows normal dispatch.
+A saved candidate enters normal validation. An interrupted pure attempt becomes
+immutable and the node returns to READY before a new attempt starts. Interrupted
+external work commits a suspended node and paused run. Recorded cancellation
+finishes before any dispatch.
 
 Tests: [compiler and runtime](../../../../tests/features/execution/),
 [state guards](../../../../tests/core/test_state_machine.py),

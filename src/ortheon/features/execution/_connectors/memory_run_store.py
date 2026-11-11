@@ -1,18 +1,10 @@
 """Single-process atomic storage without restart durability."""
 
-from datetime import UTC, datetime
 from threading import Lock
-from uuid import uuid4
 
-from ortheon.core.contracts.run import (
-    Checkpoint,
-    EventDraft,
-    ExecutionEvent,
-    StoredRun,
-    WorkflowRun,
-)
-from ortheon.core.errors import RevisionConflict, RunNotFound
-from ortheon.core.state_machine import validate_commit
+from ortheon.core.contracts.run import EventDraft, StoredRun, WorkflowRun
+from ortheon.core.errors import RunNotFound
+from ortheon.features.execution._connectors.commit_records import prepare_commit
 
 
 class InMemoryRunStore:
@@ -31,32 +23,7 @@ class InMemoryRunStore:
     ) -> StoredRun:
         """Commit everything or nothing; stale writers raise RevisionConflict."""
         with self._lock:
-            previous = self._runs.get(run.run_id)
-            actual_revision = None if previous is None else previous.snapshot.revision
-            if actual_revision != expected_revision:
-                raise RevisionConflict("Run revision does not match the expected revision")
-            validate_commit(None if previous is None else previous.snapshot, run, events)
-            history = () if previous is None else previous.events
-            timestamp = datetime.now(UTC)
-            committed_events = tuple(
-                ExecutionEvent(
-                    event_id=str(uuid4()),
-                    run_id=run.run_id,
-                    kind=draft.kind,
-                    sequence=len(history) + offset,
-                    revision=run.revision,
-                    timestamp=timestamp,
-                    node_id=draft.node_id,
-                    attempt_id=draft.attempt_id,
-                )
-                for offset, draft in enumerate(events, start=1)
-            )
-            complete_history = history + committed_events
-            stored = StoredRun(
-                snapshot=run,
-                checkpoint=Checkpoint(run, len(complete_history), timestamp),
-                events=complete_history,
-            )
+            stored = prepare_commit(self._runs.get(run.run_id), run, expected_revision, events)
             self._runs[run.run_id] = stored
             return stored
 

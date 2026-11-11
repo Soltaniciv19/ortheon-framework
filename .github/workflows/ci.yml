@@ -16,4 +16,5 @@ jobs:
       - run: uv run mypy
       - run: uv run pytest -q
       - run: uv run python examples/basic_workflow.py
+      - run: uv run python examples/sqlite_workflow.py
       - run: uv build

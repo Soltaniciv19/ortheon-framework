@@ -22,9 +22,10 @@ from ortheon.core.errors import (
 
 
 class Effect(StrEnum):
-    """Declared external-effect behavior; this slice supports pure handlers only."""
+    """Declare whether replay could repeat an external effect."""
 
     PURE = "pure"
+    EXTERNAL = "external"
 
 
 @dataclass(frozen=True, slots=True)
@@ -96,7 +97,7 @@ class NodeSpec(Protocol):
 
 @dataclass(frozen=True, slots=True)
 class Node[I, O]:
-    """An async, pure operation with strict schemas and optional deterministic gates.
+    """An async operation with strict schemas and optional deterministic gates.
 
     A router selects one of ``successors``. Without a router, exactly one successor
     is allowed for nonterminal nodes. ``effect`` is a caller assertion, not a sandbox.

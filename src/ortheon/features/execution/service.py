@@ -1,7 +1,7 @@
 """The sole coordinator of execution, validation, and committed lifecycle changes."""
 
 import asyncio
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field, replace
 from functools import partial
 from types import MappingProxyType
@@ -33,6 +33,7 @@ from ortheon.core.contracts.values import (
 )
 from ortheon.core.contracts.workflow import (
     CompiledWorkflow,
+    Effect,
     ExecutionContext,
     NodeResult,
     NodeSpec,
@@ -42,14 +43,17 @@ from ortheon.core.errors import (
     InputValidationError,
     NodeTimeoutError,
     OutputValidationError,
+    RecoveryError,
     RevisionConflict,
     RunExecutionError,
     RuntimeClosedError,
     StateTransitionError,
+    UncertainEffectError,
     ValueEncodingError,
 )
 from ortheon.core.ports.run_store import RunStore
 from ortheon.features.execution._ports.executor import Executor
+from ortheon.features.execution._tasks import finish_cleanup, join_on_cancel
 from ortheon.features.execution.compiler import compile_workflow
 from ortheon.features.execution.scheduler import next_node
 
@@ -70,7 +74,7 @@ class RunResult:
 @dataclass(slots=True)
 class _ActiveRun:
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
-    created: asyncio.Event = field(default_factory=asyncio.Event)
+    loaded: asyncio.Event = field(default_factory=asyncio.Event)
     stored: StoredRun | None = None
     handler: asyncio.Task[NodeResult[object]] | None = None
     driver: asyncio.Task[RunResult] | None = None
@@ -91,16 +95,19 @@ type _Change = Callable[[WorkflowRun], tuple[WorkflowRun, tuple[EventDraft, ...]
 
 
 class OrtheonRuntime:
-    """Run pure async workflows using one injected executor and atomic store.
+    """Run async workflows using one injected executor and atomic store.
 
     A runtime belongs to one event loop. ``cancel`` commits intent before signaling
     its handler. ``close`` cancels and joins active runs; injected stores remain
     caller-owned. Handler cancellation must be cooperative.
     """
 
-    def __init__(self, store: RunStore, executor: Executor) -> None:
+    def __init__(
+        self, store: RunStore, executor: Executor, *, exclusive_store: bool = False
+    ) -> None:
         self._store = store
         self._executor = executor
+        self._exclusive_store = exclusive_store
         self._active: dict[str, _ActiveRun] = {}
         self._closed = False
 
@@ -123,8 +130,6 @@ class OrtheonRuntime:
         identity = run_id if run_id is not None else str(uuid4())
         if not identity:
             raise ValueError("run_id must not be empty.")
-        if identity in self._active:
-            raise RevisionConflict(f"Run {identity} is already active.")
         initial = WorkflowRun(
             run_id=identity,
             workflow_id=workflow.id,
@@ -142,25 +147,77 @@ class OrtheonRuntime:
             ),
             cursor=workflow.entry,
         )
-        active = _ActiveRun()
-        self._active[identity] = active
-        active.driver = asyncio.create_task(self._drive(graph, initial, active))
+        return await self._execute(graph, identity, partial(self._create, initial))
+
+    async def resume(self, workflow: Workflow, *, run_id: str) -> RunResult:
+        """Continue an interrupted run with the same workflow version and definition.
+
+        Already committed work is retained. Interrupted pure handlers replay
+        with a new attempt. A persisted candidate goes directly to validation.
+        Terminal runs can be inspected; unresolved effects raise UncertainEffectError.
+        """
+        if self._closed:
+            raise RuntimeClosedError("Runtime is closed.")
+        if not self._exclusive_store:
+            raise RecoveryError(
+                "Resume requires an exclusively owned run store. Use sqlite_runtime."
+            )
+        graph = compile_workflow(workflow)
+        return await self._execute(graph, run_id, partial(self._load_checkpoint, graph, run_id))
+
+    async def _execute(
+        self,
+        graph: CompiledWorkflow,
+        run_id: str,
+        load: Callable[[], Awaitable[StoredRun]],
+    ) -> RunResult:
+        if run_id in self._active:
+            raise RevisionConflict(f"Run {run_id} is already active.")
+        active = self._active[run_id] = _ActiveRun()
+        active.driver = asyncio.create_task(self._drive(graph, load, active))
         try:
             # Shield the driver so caller cancellation cannot interrupt an atomic commit.
             return await asyncio.shield(active.driver)
         except asyncio.CancelledError:
             cleanup = asyncio.create_task(self._cancel_and_join(active))
-            await _finish_cleanup(cleanup)
+            await finish_cleanup(cleanup)
             raise
         finally:
-            self._active.pop(identity, None)
+            self._active.pop(run_id, None)
+
+    async def _create(self, initial: WorkflowRun) -> StoredRun:
+        return await self._store.commit(
+            initial,
+            expected_revision=None,
+            events=(
+                EventDraft(EventKind.RUN_CREATED),
+                EventDraft(EventKind.NODE_READY, initial.cursor),
+            ),
+        )
+
+    async def _load_checkpoint(self, graph: CompiledWorkflow, run_id: str) -> StoredRun:
+        stored = await self._store.get(run_id)
+        run = stored.snapshot
+        if (run.workflow_id, run.workflow_version, run.fingerprint) != (
+            graph.workflow.id,
+            graph.workflow.version,
+            graph.fingerprint,
+        ):
+            raise RecoveryError(
+                "Resume requires the original workflow ID, version, and fingerprint."
+            )
+        if run.status in _TERMINAL_RUNS:
+            raise RecoveryError(f"A {run.status} run cannot be resumed. Inspect its checkpoint.")
+        if run.status is RunStatus.PAUSED:
+            raise UncertainEffectError("The paused run requires external-effect reconciliation.")
+        return stored
 
     async def inspect(self, run_id: str) -> StoredRun:
         """Return the last committed snapshot, checkpoint, and ordered lifecycle events."""
         return await self._store.get(run_id)
 
     async def cancel(self, run_id: str) -> bool:
-        """Commit cancellation intent and signal active work; return false if terminal.
+        """Commit cancellation intent and signal work; return false for settled or paused runs.
 
         Only runs owned by this runtime can be signaled. The result of ``run`` remains
         the join boundary; this command does not wait for arbitrary handler cleanup.
@@ -168,15 +225,10 @@ class OrtheonRuntime:
         active = self._active.get(run_id)
         if active is None:
             stored = await self._store.get(run_id)
-            if stored.snapshot.status in _TERMINAL_RUNS:
+            if stored.snapshot.status in _INACTIVE_RUNS:
                 return False
             raise StateTransitionError("This runtime does not own the active run.")
-        request = asyncio.create_task(self._request_cancel(active))
-        try:
-            return await asyncio.shield(request)
-        except asyncio.CancelledError:
-            await _finish_cleanup(request)
-            raise
+        return await join_on_cancel(asyncio.create_task(self._request_cancel(active)))
 
     async def close(self) -> None:
         """Stop accepting work and cooperatively cancel and join every owned run."""
@@ -187,12 +239,7 @@ class OrtheonRuntime:
             )
         self._closed = True
         pending = tuple(self._active.values())
-        cleanup = asyncio.create_task(self._close_runs(pending))
-        try:
-            await asyncio.shield(cleanup)
-        except asyncio.CancelledError:
-            await _finish_cleanup(cleanup)
-            raise
+        await join_on_cancel(asyncio.create_task(self._close_runs(pending)))
 
     async def __aenter__(self) -> OrtheonRuntime:
         if self._closed:
@@ -221,11 +268,11 @@ class OrtheonRuntime:
                     pass
 
     async def _request_cancel(self, active: _ActiveRun) -> bool:
-        await active.created.wait()
+        await active.loaded.wait()
         async with active.lock:
             if active.commit_error is not None:
                 raise active.commit_error
-            if active.stored is None or active.stored.snapshot.status in _TERMINAL_RUNS:
+            if active.stored is None or active.stored.snapshot.status in _INACTIVE_RUNS:
                 return False
             run = active.stored.snapshot
             if run.status is not RunStatus.CANCELLING:
@@ -266,68 +313,83 @@ class OrtheonRuntime:
             return active.stored
 
     async def _drive(
-        self, graph: CompiledWorkflow, initial: WorkflowRun, active: _ActiveRun
+        self,
+        graph: CompiledWorkflow,
+        load: Callable[[], Awaitable[StoredRun]],
+        active: _ActiveRun,
     ) -> RunResult:
         try:
-            active.stored = await self._store.commit(
-                initial,
-                expected_revision=None,
-                events=(
-                    EventDraft(EventKind.RUN_CREATED),
-                    EventDraft(EventKind.NODE_READY, initial.cursor),
-                ),
-            )
+            active.stored = await load()
         finally:
-            active.created.set()
+            active.loaded.set()
         try:
-            await self._transition(
-                active,
-                lambda run: (
-                    replace(run, status=RunStatus.RUNNING),
-                    (EventDraft(EventKind.RUN_STARTED),),
-                ),
-            )
+            run = active.stored.snapshot
+            if run.status is RunStatus.CREATED:
+                await self._transition(
+                    active,
+                    lambda run: (
+                        replace(run, status=RunStatus.RUNNING),
+                        (EventDraft(EventKind.RUN_STARTED),),
+                    ),
+                )
+            elif run.status is RunStatus.RUNNING and run.attempts:
+                attempt = run.attempts[-1]
+                if attempt.status is AttemptStatus.RUNNING:
+                    node = graph.nodes[attempt.node_id]
+                    await self._transition(
+                        active, partial(_record_interruption, effect=node.effect)
+                    )
+                    if node.effect is Effect.EXTERNAL:
+                        raise UncertainEffectError(
+                            "Interrupted external handler requires reconciliation."
+                        )
             while True:
-                assert active.stored is not None
                 run = active.stored.snapshot
                 if run.status is RunStatus.CANCELLING:
                     raise _CancellationRequested
-                node = next_node(graph, run)
-                attempt_id = str(uuid4())
-                input_json = run.input_json if not run.attempts else run.attempts[-1].output_json
-                assert input_json is not None
-                await self._transition(
-                    active,
-                    partial(
-                        _start_node, node_id=node.id, attempt_id=attempt_id, input_json=input_json
-                    ),
-                )
-                try:
-                    candidate, updates = await self._invoke(node, input_json, active)
-                    await self._transition(
-                        active, partial(_record_candidate, candidate=candidate, updates=updates)
-                    )
-                    validated, output, successor, state_json = _validate_candidate(
-                        node, candidate, updates, run
-                    )
-                    stored = await self._transition(
-                        active,
-                        partial(
-                            _complete_node,
-                            output=output,
-                            successor=successor,
-                            state_json=state_json,
-                        ),
-                    )
-                except _NodeFailed as exc:
-                    await self._transition(active, partial(_fail_node, code=exc.code))
-                    raise RunExecutionError(run.run_id, node.id, exc.code) from exc.cause
+                validated, stored = await self._execute_node(graph, active, run)
                 if stored.snapshot.status is RunStatus.COMPLETED:
                     return RunResult(validated, stored.snapshot, stored.events)
         except asyncio.CancelledError, _CancellationRequested:
             await self._request_cancel(active)
             await self._finalize_cancel(active)
             raise asyncio.CancelledError from None
+
+    async def _execute_node(
+        self, graph: CompiledWorkflow, active: _ActiveRun, run: WorkflowRun
+    ) -> tuple[object, StoredRun]:
+        latest = run.attempts[-1] if run.attempts else None
+        if latest is not None and latest.status is AttemptStatus.VALIDATING:
+            node = graph.nodes[latest.node_id]
+        else:
+            node = next_node(graph, run)
+        try:
+            if latest is not None and latest.status is AttemptStatus.VALIDATING:
+                candidate, updates = latest.candidate_json, latest.candidate_state_json
+                assert candidate is not None and updates is not None
+            else:
+                input_json = _next_input(run, latest)
+                await self._transition(
+                    active,
+                    partial(
+                        _start_node, node_id=node.id, attempt_id=str(uuid4()), input_json=input_json
+                    ),
+                )
+                candidate, updates = await self._invoke(node, input_json, active)
+                await self._transition(
+                    active, partial(_record_candidate, candidate=candidate, updates=updates)
+                )
+            validated, output, successor, state_json = _validate_candidate(
+                node, candidate, updates, run
+            )
+            stored = await self._transition(
+                active,
+                partial(_complete_node, output=output, successor=successor, state_json=state_json),
+            )
+        except _NodeFailed as exc:
+            await self._transition(active, partial(_fail_node, code=exc.code))
+            raise RunExecutionError(run.run_id, node.id, exc.code) from exc.cause
+        return validated, stored
 
     async def _invoke(
         self, node: NodeSpec, input_json: bytes, active: _ActiveRun
@@ -405,26 +467,63 @@ class OrtheonRuntime:
 
 
 _TERMINAL_RUNS = frozenset({RunStatus.COMPLETED, RunStatus.FAILED, RunStatus.CANCELLED})
-
-
-async def _finish_cleanup[T](task: asyncio.Task[T]) -> T:
-    while True:
-        try:
-            return await asyncio.shield(task)
-        except asyncio.CancelledError:
-            if task.done():
-                return task.result()
+_INACTIVE_RUNS = _TERMINAL_RUNS | {RunStatus.PAUSED}
 
 
 def _attempt_id(run: WorkflowRun, node_id: str) -> str | None:
     return next(
-        (attempt.attempt_id for attempt in run.attempts if attempt.node_id == node_id), None
+        (attempt.attempt_id for attempt in reversed(run.attempts) if attempt.node_id == node_id),
+        None,
     )
+
+
+def _next_input(run: WorkflowRun, latest: NodeAttempt | None) -> bytes:
+    if latest is None:
+        return run.input_json
+    payload = (
+        latest.input_json if latest.status is AttemptStatus.INTERRUPTED else latest.output_json
+    )
+    assert payload is not None
+    return payload
+
+
+def _record_interruption(
+    run: WorkflowRun, effect: Effect
+) -> tuple[WorkflowRun, tuple[EventDraft, ...]]:
+    attempt = run.attempts[-1]
+    if effect is Effect.PURE:
+        attempt_status = AttemptStatus.INTERRUPTED
+        node_status = NodeStatus.READY
+        run_status = RunStatus.RUNNING
+        events = (EventDraft(EventKind.NODE_INTERRUPTED, attempt.node_id, attempt.attempt_id),)
+    else:
+        attempt_status = AttemptStatus.UNCERTAIN
+        node_status = NodeStatus.SUSPENDED
+        run_status = RunStatus.PAUSED
+        events = (
+            EventDraft(EventKind.NODE_SUSPENDED, attempt.node_id, attempt.attempt_id),
+            EventDraft(EventKind.RUN_PAUSED),
+        )
+    return replace(
+        run,
+        status=run_status,
+        attempts=(*run.attempts[:-1], replace(attempt, status=attempt_status)),
+        nodes=tuple(
+            replace(node, status=node_status) if node.node_id == attempt.node_id else node
+            for node in run.nodes
+        ),
+    ), events
 
 
 def _start_node(
     run: WorkflowRun, node_id: str, attempt_id: str, input_json: bytes
 ) -> tuple[WorkflowRun, tuple[EventDraft, ...]]:
+    latest = run.attempts[-1] if run.attempts else None
+    number = (
+        latest.number + 1
+        if latest is not None and latest.status is AttemptStatus.INTERRUPTED
+        else 1
+    )
     return replace(
         run,
         nodes=tuple(
@@ -433,7 +532,7 @@ def _start_node(
         ),
         attempts=(
             *run.attempts,
-            NodeAttempt(attempt_id, node_id, 1, AttemptStatus.RUNNING, input_json=input_json),
+            NodeAttempt(attempt_id, node_id, number, AttemptStatus.RUNNING, input_json=input_json),
         ),
     ), (EventDraft(EventKind.NODE_STARTED, node_id, attempt_id),)
 

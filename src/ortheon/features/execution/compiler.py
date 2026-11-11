@@ -79,8 +79,8 @@ def _is_async(call: object) -> bool:
 def _check_node(node: NodeSpec) -> None:
     if not _is_async(node.handler):
         raise GraphValidationError(f"Node {node.id!r} requires an async handler.")
-    if node.effect is not Effect.PURE:
-        raise GraphValidationError("Only explicitly pure handlers are supported in this slice.")
+    if not isinstance(node.effect, Effect):
+        raise GraphValidationError("A node must declare a supported Effect.")
     if node.timeout is not None and (
         isinstance(node.timeout, bool) or not math.isfinite(node.timeout) or node.timeout < 0
     ):

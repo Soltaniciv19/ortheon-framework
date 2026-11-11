@@ -9,6 +9,7 @@ class RunStatus(StrEnum):
     CREATED = "created"
     RUNNING = "running"
     CANCELLING = "cancelling"
+    PAUSED = "paused"
     COMPLETED = "completed"
     FAILED = "failed"
     CANCELLED = "cancelled"
@@ -19,6 +20,7 @@ class NodeStatus(StrEnum):
     READY = "ready"
     RUNNING = "running"
     VALIDATING = "validating"
+    SUSPENDED = "suspended"
     COMPLETED = "completed"
     FAILED = "failed"
     SKIPPED = "skipped"
@@ -31,6 +33,8 @@ class AttemptStatus(StrEnum):
     SUCCEEDED = "succeeded"
     FAILED = "failed"
     CANCELLED = "cancelled"
+    INTERRUPTED = "interrupted"
+    UNCERTAIN = "uncertain"
 
 
 class FailureCode(StrEnum):
@@ -113,7 +117,10 @@ class EventKind(StrEnum):
     NODE_FAILED = "node_failed"
     NODE_SKIPPED = "node_skipped"
     NODE_CANCELLED = "node_cancelled"
+    NODE_INTERRUPTED = "node_interrupted"
+    NODE_SUSPENDED = "node_suspended"
     RUN_CANCELLING = "run_cancelling"
+    RUN_PAUSED = "run_paused"
     RUN_COMPLETED = "run_completed"
     RUN_FAILED = "run_failed"
     RUN_CANCELLED = "run_cancelled"

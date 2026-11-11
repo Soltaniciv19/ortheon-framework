@@ -1,13 +1,13 @@
 # Ortheon — Architecture (Nomad-Inspired, Feature-First)
 
-> **Status:** Target architecture; Phase 0/1 implementation scope is defined by the runtime contract.  
+> **Status:** The runtime contract defines implemented scope through Phase 2.\
 > **Last reviewed:** 2026-11-11  
 > **Audience:** Human maintainers, Codex/Claude and other coding agents, contributors  
 > **Language:** Python 3.14+  
 > **Principle:** **Build agents, not infrastructure. Preserve the reasons, not just the code.**  
 > **Approach:** Nomad-inspired five pillars + explicit runtime correctness contracts + pragmatic ports/adapters.
 
-**Authority and current scope:** This file defines the **target architecture**, including future capabilities. Initial inspection on 2026-11-11 found no implementation or earlier runtime contract to migrate. [The runtime contract](__Docs__/runtime-contract.md) defines the current Phase 1 execution semantics; this file governs module organization and the roadmap. [ADR 0001](__Docs__/adr/0001-initial-runtime.md) records the initial scope. Preserve runtime correctness when extending either document; later phases below are plans, not implemented functionality.
+**Authority and current scope:** This file defines module organization and the roadmap. [The runtime contract](__Docs__/runtime-contract.md) defines the implemented execution and recovery semantics. [ADR 0001](__Docs__/adr/0001-initial-runtime.md) records the initial scope and [ADR 0002](__Docs__/adr/0002-sqlite-recovery.md) records the durability decisions.
 
 **Attribution:** Organizational concepts are adapted from [RikhoDev/NomadArchitecture](https://github.com/RikhoDev/NomadArchitecture) (main branch, reviewed 2026-11-11), especially its [README](https://github.com/RikhoDev/NomadArchitecture/blob/main/README.md), [Worldview](https://github.com/RikhoDev/NomadArchitecture/blob/main/Worldview.md), and [FEATURE_TEMPLATE](https://github.com/RikhoDev/NomadArchitecture/blob/main/FEATURE_TEMPLATE.md). NomadArchitecture is an experimental approach, not a proven universal standard. Ortheon adapts its ideas to Python and a stateful agent runtime; it does not claim to be a drop-in implementation.
 
@@ -175,7 +175,7 @@ No ritual folders without a real use case: pure features may omit `_ports` or `_
 
 ### 4.2 Node states and legal transitions
 
-The diagram includes future retry/suspension flow. The initial slice omits retries, suspension, and uncertain-effect handling; its exhaustive guarded run, node and attempt transition tables are in [runtime contract section 4](__Docs__/runtime-contract.md#4-state-machines-and-guards); unlisted transitions are forbidden.
+The diagram includes future retry and reconciliation flow. SQLite recovery can replay interrupted pure work or pause on an uncertain external effect. The [runtime contract](__Docs__/runtime-contract.md#4-state-machines-and-guards) lists the implemented transitions.
 
 ```mermaid
 stateDiagram-v2
@@ -186,11 +186,11 @@ stateDiagram-v2
   VALIDATING --> COMPLETED
   VALIDATING --> FAILED
   RUNNING --> FAILED
+  RUNNING --> READY: Pure attempt interrupted
   RUNNING --> RETRY_WAIT: Safe retryable failure
   VALIDATING --> RETRY_WAIT: Safe retryable failure
   RETRY_WAIT --> READY: Retry deadline reached
   RUNNING --> SUSPENDED: Uncertain outcome or approval
-  VALIDATING --> SUSPENDED: Recovery required
   SUSPENDED --> READY: Safe replay resolved
   SUSPENDED --> COMPLETED: Evidence validated and committed
   SUSPENDED --> FAILED: Definitive failure resolved
@@ -253,7 +253,7 @@ Checkpoint **committed workflow state**, not just conversation messages. The mod
 
 **Checkpoint rule:** One `RunStore.commit` atomically persists aggregate changes, attempt/result evidence, revision increment, checkpoint and required lifecycle events. Checkpoint creation, attempt start, provisional handler return, success, retry, pause/resume and cancellation; the later agent phase also records model/tool evidence boundaries. Node completion includes route selection and successor readiness or terminal run completion. Never split writable state, checkpoint and audit-event ports. Noncritical telemetry runs outside the transaction. See the [boundary matrix](__Docs__/runtime-contract.md#5-checkpoint-boundaries-and-atomicity).
 
-**Resume rule:** Load the most recent committed checkpoint and verify exact schema/workflow/code compatibility; do not re-run completed nodes. Continue eligible idle work or explicitly resume a resolved paused run. Close interrupted active attempts as uncertain and apply the [recovery requirements](__Docs__/runtime-contract.md#6-recovery-and-effect-boundaries), using complete provisional candidates where available. Unsafe uncertain effects require reconciliation; failed terminal runs require a new run. Historical checkpoints are read-only, not rewind commands.
+**Resume rule:** Load the latest committed checkpoint and verify the database format and workflow identity, version, and fingerprint. Retain completed nodes, validate saved candidates, and replay interrupted pure handlers with a new attempt. Pause on external attempts interrupted before their candidate commits. The [runtime contract](__Docs__/runtime-contract.md#6-recovery-and-effect-boundaries) defines cancellation and terminal outcomes. Reconciliation of paused runs is future work.
 
 **Distributed correctness:** Broker delivery is typically *at least once*. There is no general exactly-once execution for external effects. Use stable idempotency keys, attempt IDs, leases/fencing tokens, optimistic concurrency and, where needed, an outbox and external reconciliation. Automatic retry of non-idempotent side effects should be disabled unless explicitly configured as safe.
 
@@ -484,7 +484,7 @@ finally:
     await runtime.close()
 ```
 
-`local_runtime` is exported from `ortheon` but implemented/wired in `hosts/sdk/`. This initial slice uses memory only; database paths and restart recovery are not supported. The host supplies the execution feature and connectors; application authors should not construct the scheduler manually. See the [runnable branching example](examples/basic_workflow.py) and the [facade and port contracts](__Docs__/runtime-contract.md#3-runtime-interfaces).
+`local_runtime` and `sqlite_runtime` are exported from `ortheon` and wired in `hosts/sdk/`. The SQLite context owns a local database and enables `resume` through the same runtime. See the [branching example](examples/basic_workflow.py), [SQLite example](examples/sqlite_workflow.py), and [runtime interfaces](__Docs__/runtime-contract.md#3-runtime-interfaces).
 
 ---
 
@@ -508,10 +508,10 @@ finally:
 - Support declared pure handlers, sequential edges, and single-choice routing; defer retries, external effects, and resume.
 - Acceptance: a 3-node workflow runs; a conditional edge works; invalid definitions fail compilation; failed validation prevents completion; state, event, atomicity, and cancellation tests pass.
 
-### Phase 2 — Durable local runtime (planned)
+### Phase 2 — Durable local runtime (implemented)
 
 - Add SQLite atomic commits, format compatibility, process ownership, and state-versioned checkpoints.
-- Define interrupted-attempt classification and safe resume before exposing recovery APIs.
+- Classify interrupted attempts and resume safe work through the same execution driver.
 - Acceptance: restart does not repeat committed work; safe replay, confirmed outcomes, and uncertain effects are distinguished; concurrent ownership fails explicitly.
 
 ### Phase 3 — Agents, context, evaluation, and developer experience (planned)

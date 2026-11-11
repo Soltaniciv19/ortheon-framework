@@ -1,6 +1,6 @@
 # Execution — Traces
 
-Verified locally on 2026-11-11 with Python 3.14.7 on macOS. The repository had no
+Phase 1 was initially verified on 2026-11-11 with Python 3.14.7 on macOS. The repository had no
 Git metadata, so these results have no commit identifier. CI is configured but
 was not run on a remote service.
 
@@ -63,9 +63,44 @@ records; the example deliberately prints stable values for reproduction.
   [import tests](../../../../tests/contracts/test_import_boundaries.py): lifecycle
   rules, dependency direction, and acyclic module imports.
 
+## Phase 2 verification
+
+Verified on 2026-11-11 on Linux, starting from baseline commit `5a8b2fe`.
+
+| Check | Observed |
+|---|---|
+| Original suite at `5a8b2fe` | 103 passed on Python 3.14.4 |
+| Updated suite | 118 passed on Python 3.14.4 and 118 passed on Python 3.15.2 |
+| Ruff 0.17.4 lint and format | All checks passed. 35 files already formatted. |
+| In-memory example | Same result and lifecycle sequence as Phase 1 |
+| SQLite example | Output below |
+| Locked mypy and package build | Blocked by missing cached mypy and Hatchling packages and unavailable registry access |
+
+Python 3.14.4 used the system Pydantic 2.12.5 and SQLite 3.46.1.
+Python 3.15.2 used locked Pydantic 2.14.3. Both test runs used pytest 9.2.0
+and pytest-asyncio 1.4.1.post1. The Linux sandbox rejects socket send and receive
+on asyncio's wakeup socket, so the local test harness used descriptor reads
+and writes for loop wakeups. The harness lives outside the repository.
+
+```text
+Result — large: 42
+Reopened run: completed; revision: 10
+Checkpoint event sequence: 16
+```
+
+- [SQLite recovery tests](../../../../tests/features/execution/test_sqlite_recovery.py)
+  terminate a real owner process, reopen the file, and prove that completed work
+  remains committed. Interrupted pure work receives a new attempt. An interrupted
+  external handler pauses, and committed cancellation takes precedence over dispatch.
+- The same tests force event insertion failures to verify transactional rollback,
+  then resume from created, ready, and validating checkpoints. They also verify
+  terminal outcome preservation, workflow mismatch rejection, exclusive ownership,
+  cancellation during open, revision conflicts, and database format rejection.
+- The [store regression test](../../../../tests/features/execution/test_memory_run_store.py)
+  rejects cancellation intent bundled with node progress.
+
 ## Known gaps
 
-No SQLite, restart recovery, external-effect reconciliation, retries, agents,
-parallel execution, telemetry exporters, or network hosts are implemented or
-tested. Cancellation is cooperative; blocking or nonterminating user code is
-not preempted. There are no throughput benchmarks or cross-process guarantees.
+External-effect reconciliation, failure retries, agents, parallel execution,
+telemetry exporters, and network hosts are future work. SQLite tests exercised
+local files and competing processes on Linux. Cancellation is cooperative.

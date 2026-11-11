@@ -34,7 +34,7 @@ class StateTransitionError(OrtheonError):
 
 
 class PersistenceError(OrtheonError):
-    """The store could not commit; the runtime does not assume success."""
+    """The store could not open, read, or commit an authoritative record."""
 
 
 class RevisionConflict(PersistenceError):
@@ -43,6 +43,18 @@ class RevisionConflict(PersistenceError):
 
 class RunNotFound(PersistenceError):
     """The requested run is not present in this store."""
+
+
+class StoreOwnershipError(PersistenceError):
+    """Another connection holds the SQLite database lock."""
+
+
+class RecoveryError(OrtheonError):
+    """The requested checkpoint cannot be resumed."""
+
+
+class UncertainEffectError(RecoveryError):
+    """An interrupted external effect requires reconciliation before replay."""
 
 
 class RuntimeClosedError(OrtheonError):

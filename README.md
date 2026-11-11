@@ -1,7 +1,7 @@
 # Ortheon
 
-Python 3.14+ typed workflows with guarded execution and atomic in-memory state.
-The initial implementation covers Phase 0 and a complete Phase 1 execution slice.
+Python 3.14+ typed workflows with guarded execution, atomic checkpoints, and
+optional SQLite recovery. The implementation covers Phases 0–2.
 No network services or model credentials are needed.
 
 ## Install and run
@@ -11,6 +11,7 @@ From the repository root, with [uv](https://docs.astral.sh/uv/) installed:
 ```sh
 uv sync --locked --python 3.14
 uv run python examples/basic_workflow.py
+uv run python examples/sqlite_workflow.py
 ```
 
 Or install the runtime with an existing Python 3.14+ interpreter:
@@ -80,6 +81,38 @@ await the original run task to join cleanup. Cancelling the caller task also
 cleans up owned work and re-raises `asyncio.CancelledError`. `close()` cancels and
 joins active runs and prevents new work. Handlers must cooperate with cancellation.
 
+## SQLite and restart recovery
+
+Use an explicit run ID and keep the database file across restarts.
+
+```python
+from ortheon import sqlite_runtime
+
+async with sqlite_runtime("ortheon.db") as runtime:
+    await runtime.run(workflow, input=21, run_id="job-42")
+```
+
+After an interruption, reopen the database and inspect the committed checkpoint.
+Pass the original workflow to resume a nonterminal run.
+
+```python
+async with sqlite_runtime("ortheon.db") as runtime:
+    stored = await runtime.inspect("job-42")
+    result = await runtime.resume(workflow, run_id="job-42")
+```
+
+Completed nodes retain their outputs. A saved handler result goes through
+validation without calling its handler again. An interrupted pure handler can
+replay in a new attempt. Declare `Effect.EXTERNAL` for handlers whose replay
+could repeat an external effect. If such a handler was interrupted before its
+result was saved, recovery pauses the run and raises `UncertainEffectError`.
+Applications can inspect the paused attempt for reconciliation.
+
+Use one local runtime per database file. Another opener raises
+`StoreOwnershipError`. Increase `Workflow.version` when callable behavior
+changes. Resume checks the ID, version, and structural fingerprint. Terminal runs
+are available through `inspect`.
+
 ## Verify
 
 ```sh
@@ -110,16 +143,16 @@ src/ortheon/
 │   ├── scheduler.py
 │   ├── service.py              execution and lifecycle authority
 │   ├── _ports/executor.py
-│   ├── _connectors/            local executor and in-memory store
+│   ├── _connectors/            local executor, in-memory and SQLite stores
 │   └── README.md, Map.md, Traces.md
 └── hosts/sdk/composition.py    local dependency wiring
 tests/
 ├── contracts/                 import boundaries and dependency cycles
 ├── core/                      transition rules
-└── features/execution/        compiler, runtime, store, cancellation
-examples/basic_workflow.py
+└── features/execution/        compiler, runtime, stores, cancellation, recovery
+examples/                      in-memory and SQLite workflows
 __Docs__/runtime-contract.md
-__Docs__/adr/0001-initial-runtime.md
+__Docs__/adr/                  execution and recovery decisions
 .github/workflows/ci.yml
 pyproject.toml, uv.lock, .python-version
 ARCHITECTURE.md, AGENTS.md
@@ -127,14 +160,11 @@ ARCHITECTURE.md, AGENTS.md
 
 ## Scope and next step
 
-Handlers declare `Effect.PURE` (the default); this is a caller contract, not a
-sandbox. There are no retries, external-effect guarantees, durable storage,
-resume, parallel nodes, agent loops, CLI, or infrastructure integrations.
-Checkpoints are inspection snapshots in memory. Run history remains in memory
-for the store's lifetime; there is no retention policy yet. One runtime belongs
-to one event loop. No performance or distributed execution claims are made.
+Each runtime belongs to one event loop. Each store keeps the latest checkpoint
+and full event history per run. SQLite is for local files and one owner. Recovery
+supports interrupted pure work and saved candidates. Reconciliation of uncertain
+external effects remains an application responsibility.
 
-Next: a SQLite `RunStore` with atomic commits, format compatibility, exclusive
-process ownership, interrupted-attempt classification, and recovery tests before
-exposing resume. See the [runtime contract](__Docs__/runtime-contract.md),
-[scope ADR](__Docs__/adr/0001-initial-runtime.md), and [target architecture](ARCHITECTURE.md).
+Phase 3 starts with a provider-neutral model and tool loop that executes through
+the existing node lifecycle. See the [runtime contract](__Docs__/runtime-contract.md),
+[recovery ADR](__Docs__/adr/0002-sqlite-recovery.md), and [target architecture](ARCHITECTURE.md).

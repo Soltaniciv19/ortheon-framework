@@ -329,6 +329,37 @@ async def test_cancellation_intent_rejects_later_handler_result() -> None:
     assert await store.get("run") == before
 
 
+async def test_cancellation_intent_cannot_commit_with_node_progress() -> None:
+    store = InMemoryRunStore()
+    started = await start_attempt(store, created_run())
+    before = await store.get("run")
+    invalid = replace(
+        started,
+        revision=3,
+        status=RunStatus.CANCELLING,
+        cancel_requested=True,
+        nodes=(NodeRecord("first", NodeStatus.VALIDATING),),
+        attempts=(
+            replace(
+                started.attempts[0],
+                status=AttemptStatus.VALIDATING,
+                candidate_json=b"42",
+                candidate_state_json=b"{}",
+            ),
+        ),
+    )
+    with pytest.raises(StateTransitionError, match="without node changes"):
+        await store.commit(
+            invalid,
+            expected_revision=2,
+            events=(
+                EventDraft(EventKind.RUN_CANCELLING),
+                EventDraft(EventKind.NODE_VALIDATING, "first", "attempt"),
+            ),
+        )
+    assert await store.get("run") == before
+
+
 async def test_attempt_cannot_start_while_run_remains_created() -> None:
     store = InMemoryRunStore()
     initial = created_run()
