@@ -46,6 +46,18 @@ class FailureCode(StrEnum):
     TIMEOUT = "timeout"
     ROUTING = "routing"
     STATE_UPDATE = "state_update"
+    JOIN_REDUCTION = "join_reduction"
+    LOOP_LIMIT = "loop_limit"
+    RUN_BUDGET = "run_budget"
+    AGENT_PROVIDER = "agent_provider"
+    AGENT_RESPONSE = "agent_response"
+    AGENT_BUDGET = "agent_budget"
+    AGENT_CONTEXT = "agent_context"
+    TOOL_INPUT = "tool_input"
+    TOOL_AUTHORIZATION = "tool_authorization"
+    TOOL_EXECUTION = "tool_execution"
+    TOOL_TIMEOUT = "tool_timeout"
+    TOOL_OUTPUT = "tool_output"
 
 
 @dataclass(frozen=True, slots=True)
@@ -66,6 +78,25 @@ class NodeRecord:
         _check_json_bytes(self.output_json)
 
 
+class EvidenceKind(StrEnum):
+    MODEL_RESPONSE = "model_response"
+    TOOL_INTENT = "tool_intent"
+    TOOL_SUCCEEDED = "tool_succeeded"
+    TOOL_UNVERIFIED = "tool_unverified"
+
+
+@dataclass(frozen=True, slots=True)
+class AttemptEvidence:
+    """A normalized model turn, authorized tool intent, or code-observed outcome."""
+
+    kind: EvidenceKind
+    call_id: str | None = None
+    payload_json: bytes | None = None
+
+    def __post_init__(self) -> None:
+        _check_json_bytes(self.payload_json)
+
+
 @dataclass(frozen=True, slots=True)
 class NodeAttempt:
     attempt_id: str
@@ -77,11 +108,13 @@ class NodeAttempt:
     candidate_state_json: bytes | None = None
     output_json: bytes | None = None
     failure: Failure | None = None
+    evidence: tuple[AttemptEvidence, ...] = ()
 
     def __post_init__(self) -> None:
         _check_json_bytes(
             self.input_json, self.candidate_json, self.candidate_state_json, self.output_json
         )
+        object.__setattr__(self, "evidence", tuple(self.evidence))
 
 
 @dataclass(frozen=True, slots=True)
@@ -100,11 +133,13 @@ class WorkflowRun:
     output_json: bytes | None = None
     failure: Failure | None = None
     cancel_requested: bool = False
+    parallel_branches: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         _check_json_bytes(self.input_json, self.state_json, self.output_json)
         object.__setattr__(self, "nodes", tuple(self.nodes))
         object.__setattr__(self, "attempts", tuple(self.attempts))
+        object.__setattr__(self, "parallel_branches", tuple(self.parallel_branches))
 
 
 class EventKind(StrEnum):
@@ -124,6 +159,10 @@ class EventKind(StrEnum):
     RUN_COMPLETED = "run_completed"
     RUN_FAILED = "run_failed"
     RUN_CANCELLED = "run_cancelled"
+    MODEL_RESPONSE = "model_response"
+    TOOL_INTENT = "tool_intent"
+    TOOL_SUCCEEDED = "tool_succeeded"
+    TOOL_UNVERIFIED = "tool_unverified"
 
 
 @dataclass(frozen=True, slots=True)
@@ -143,6 +182,24 @@ class ExecutionEvent:
     timestamp: datetime
     node_id: str | None = None
     attempt_id: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class EventPage:
+    """One ordered page and the last committed event from the same read."""
+
+    events: tuple[ExecutionEvent, ...]
+    latest: ExecutionEvent
+
+    @property
+    def settled(self) -> bool:
+        """Whether the committed run is terminal or paused."""
+        return self.latest.kind in {
+            EventKind.RUN_COMPLETED,
+            EventKind.RUN_FAILED,
+            EventKind.RUN_CANCELLED,
+            EventKind.RUN_PAUSED,
+        }
 
 
 @dataclass(frozen=True, slots=True)

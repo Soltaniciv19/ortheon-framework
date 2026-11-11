@@ -13,6 +13,7 @@ from pydantic_core import PydanticSerializationError
 from ortheon.core.contracts.run import (
     Checkpoint,
     EventDraft,
+    EventPage,
     ExecutionEvent,
     StoredRun,
     WorkflowRun,
@@ -59,6 +60,47 @@ class SQLiteRunStore:
         if stored is None:
             raise RunNotFound(f"Run not found: {run_id}")
         return stored
+
+    async def read_events(self, run_id: str, *, after: int, limit: int) -> EventPage:
+        return await self._call(partial(self._read_events, run_id, after, limit))
+
+    def _read_events(self, run_id: str, after: int, limit: int) -> EventPage:
+        connection = self._database
+        row = connection.execute(
+            """
+            SELECT r.last_event_sequence, e.event
+            FROM runs r LEFT JOIN run_events e
+              ON e.run_id = r.run_id AND e.sequence = r.last_event_sequence
+            WHERE r.run_id = ?
+            """,
+            (run_id,),
+        ).fetchone()
+        if row is None:
+            raise RunNotFound(f"Run not found: {run_id}")
+        sequence, latest_payload = row
+        try:
+            latest = _EVENT.validate_json(latest_payload, strict=True)
+            events: tuple[ExecutionEvent, ...] = ()
+            if after < sequence:
+                rows = connection.execute(
+                    "SELECT event FROM run_events WHERE run_id = ? AND sequence > ?"
+                    " ORDER BY sequence LIMIT ?",
+                    (run_id, after, min(limit, sequence - after)),
+                )
+                events = tuple(_EVENT.validate_json(payload, strict=True) for (payload,) in rows)
+        except ValidationError:
+            raise PersistenceError("SQLite run events are invalid.") from None
+        if (
+            latest.run_id != run_id
+            or latest.sequence != sequence
+            or len(events) != min(limit, max(sequence - after, 0))
+            or any(
+                event.run_id != run_id or event.sequence != expected
+                for expected, event in enumerate(events, start=after + 1)
+            )
+        ):
+            raise PersistenceError("SQLite checkpoint and event history disagree.")
+        return EventPage(events, latest)
 
     async def commit(
         self,

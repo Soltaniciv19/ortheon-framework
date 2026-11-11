@@ -1,13 +1,13 @@
 # Ortheon — Architecture (Nomad-Inspired, Feature-First)
 
-> **Status:** The runtime contract defines implemented scope through Phase 2.\
+> **Status:** The runtime contract defines implemented scope through Phase 6.\
 > **Last reviewed:** 2026-11-11  
 > **Audience:** Human maintainers, Codex/Claude and other coding agents, contributors  
 > **Language:** Python 3.14+  
 > **Principle:** **Build agents, not infrastructure. Preserve the reasons, not just the code.**  
 > **Approach:** Nomad-inspired five pillars + explicit runtime correctness contracts + pragmatic ports/adapters.
 
-**Authority and current scope:** This file defines module organization and the roadmap. [The runtime contract](__Docs__/runtime-contract.md) defines the implemented execution and recovery semantics. [ADR 0001](__Docs__/adr/0001-initial-runtime.md) records the initial scope and [ADR 0002](__Docs__/adr/0002-sqlite-recovery.md) records the durability decisions.
+**Authority and current scope:** This file defines module organization and the roadmap. [The runtime contract](__Docs__/runtime-contract.md) defines execution and recovery semantics. [ADRs](__Docs__/adr/) record the initial runtime, SQLite recovery, agent evidence, HTTP delivery, distributed execution, and advanced graph decisions.
 
 **Attribution:** Organizational concepts are adapted from [RikhoDev/NomadArchitecture](https://github.com/RikhoDev/NomadArchitecture) (main branch, reviewed 2026-11-11), especially its [README](https://github.com/RikhoDev/NomadArchitecture/blob/main/README.md), [Worldview](https://github.com/RikhoDev/NomadArchitecture/blob/main/Worldview.md), and [FEATURE_TEMPLATE](https://github.com/RikhoDev/NomadArchitecture/blob/main/FEATURE_TEMPLATE.md). NomadArchitecture is an experimental approach, not a proven universal standard. Ortheon adapts its ideas to Python and a stateful agent runtime; it does not claim to be a drop-in implementation.
 
@@ -53,7 +53,7 @@ A developer should be able to define a typed workflow or an LLM agent, run it lo
 | `Core/` | `src/ortheon/core/` | Small stable domain vocabulary, immutable execution records, transition guards, cross-feature contracts, atomic `RunStore` port | **No** vendor SDKs, HTTP, SQL, queues, runtime composition |
 | `Features/` | `src/ortheon/features/` | Vertical slices: graph execution, agents, context, evaluation, observability, security; each contains code + docs + local ports/connectors | Each feature owns a capability and its policies; no global `services/` dumping ground |
 | `Foundations/` | `src/ortheon/foundations/` | Proven reusable, policy-free mechanisms extracted from multiple features | Must not own the run state machine or make business/routing decisions |
-| `Hosts/` | `src/ortheon/hosts/` | SDK, CLI, FastAPI, future worker entrypoints and composition factories | Translate requests and wire dependencies; do not own workflow decisions |
+| `Hosts/` | `src/ortheon/hosts/` | SDK, CLI, FastAPI, worker entrypoints and composition | Translate requests and wire dependencies; do not own workflow decisions |
 | `__Docs/` | `__Docs__/` at repository root | Canonical runtime contract, ADRs, worldview, contributor transmission and architectural decisions | Versioned, reviewed guidance; not an unbounded scratchpad |
 
 **Feature-local supports** (inspired by Nomad's templates):
@@ -131,7 +131,7 @@ This diagram shows behavior-level interactions. **In code**, cross-feature coupl
 | Python SDK and runtime factory | `hosts/sdk/` + package `__init__.py` | Public facade and dependency composition | Workflow scheduling algorithms |
 | CLI | `hosts/cli/` | Parsing and rendering, exit codes, user interaction | Direct storage writes or shadow state machine |
 | FastAPI | `hosts/fastapi/` | Routes, SSE, auth injection and request/response mapping | Independent workflow semantics |
-| Distributed workers (later) | `hosts/worker/`, `features/distributed/` | Worker host + scheduling/claims capability, under Core execution contracts | Trusting broker delivery as a successful state transition |
+| Distributed workers | `hosts/worker/`, `features/distributed/` | Worker host and dispatch coordination under Core execution contracts | Trusting broker delivery as a successful state transition |
 | Technical decision records | `__Docs__/` | Normative contracts, ADRs, onboarding and architectural history | Claims of implemented behavior without code/test evidence |
 
 ### 3.1 Feature anatomy and limits
@@ -218,9 +218,16 @@ A validator can prove structural or concrete conditions, **not** that an LLM's s
 
 ### 4.4 Graph semantics
 
-For v0.1 support: single entrypoint, sequential nodes, conditional routing selecting exactly one successor, explicit terminal nodes, and declared top-level state replacements. A node runs at most once logically on the selected path, with separately numbered retries. Alternative branches may converge, but there is no parallel join. Detect invalid edges, unsafe input bindings and unreachable nodes when compiling. Reject **all cycles and parallel fan-out** until Phase 6.
+Workflows have one entrypoint, explicit terminals, strict edge schemas,
+and declared top-level state replacements. Conditional routing selects one
+successor. An explicit parallel group runs ordered single-node branches with
+isolated inputs and state, then reduces their committed results at the join.
+A bounded loop expands to distinct node invocations so each iteration keeps
+immutable attempts and its own trace events.
 
-Add parallel branches and fan-in later, with a **documented state merge strategy** (e.g. per-key reducers or conflict errors). Do not let parallel nodes mutate a shared Python dict without synchronization and deterministic merge rules.
+The execution feature implements both constructs in the same runtime. See the
+[advanced graph contract](__Docs__/runtime-contract.md#11-advanced-graphs-and-multi-agent-workflows)
+and [ADR 0006](__Docs__/adr/0006-bounded-workflow-graphs.md).
 
 ### 4.5 Run algorithm (conceptual)
 
@@ -241,7 +248,7 @@ while run is active:
     publish committed events to optional sinks outside the transaction
 ```
 
-The scheduler decides **what** runs; an executor performs **how** it runs. The engine alone validates and commits lifecycle transitions through `RunStore`. Implement `LocalExecutor` first, called directly without a broker. Later `QueueExecutor` dispatches IDs to workers while the durable store remains authoritative. Failure, conflict and cancellation handling follow the normative transition tables.
+The scheduler selects the next node, and the executor invokes its handler. The engine alone validates and commits lifecycle transitions through `RunStore`. Both local and distributed hosts use `LocalExecutor`. Distributed workers acquire a run lease before resuming the same engine. Failure, conflict and cancellation follow the normative transition tables.
 
 ---
 
@@ -251,7 +258,7 @@ Checkpoint **committed workflow state**, not just conversation messages. The mod
 
 **MVP checkpoint schema:** record schema version, `run_id`, workflow/code version and definition fingerprint, `state_version` (the run revision), `state_data`, run/node statuses, cursor, completed result references, attempt metadata, retry deadline, pause/cancel information, last event sequence and creation timestamp. Attempt history may occupy separate storage tables but participates in the same atomic store contract. Use JSON-compatible data and artifact references instead of arbitrary pickled Python objects.
 
-**Checkpoint rule:** One `RunStore.commit` atomically persists aggregate changes, attempt/result evidence, revision increment, checkpoint and required lifecycle events. Checkpoint creation, attempt start, provisional handler return, success, retry, pause/resume and cancellation; the later agent phase also records model/tool evidence boundaries. Node completion includes route selection and successor readiness or terminal run completion. Never split writable state, checkpoint and audit-event ports. Noncritical telemetry runs outside the transaction. See the [boundary matrix](__Docs__/runtime-contract.md#5-checkpoint-boundaries-and-atomicity).
+**Checkpoint rule:** One `RunStore.commit` atomically persists aggregate changes, attempt/result evidence, revision increment, checkpoint and required lifecycle events. Phase 3 records normalized model responses and tool intent and outcomes on the active attempt. Node completion includes route selection and successor readiness or terminal run completion. Noncritical telemetry runs outside the transaction. See the [boundary matrix](__Docs__/runtime-contract.md#5-checkpoint-boundaries-and-atomicity).
 
 **Resume rule:** Load the latest committed checkpoint and verify the database format and workflow identity, version, and fingerprint. Retain completed nodes, validate saved candidates, and replay interrupted pure handlers with a new attempt. Pause on external attempts interrupted before their candidate commits. The [runtime contract](__Docs__/runtime-contract.md#6-recovery-and-effect-boundaries) defines cancellation and terminal outcomes. Reconciliation of paused runs is future work.
 
@@ -263,20 +270,20 @@ For MVP durability, use SQLite with exclusive process ownership, serialized writ
 
 ## 6. Agent Engine and Tool Execution
 
-The planned `features/agents/` capability will provide a provider-independent loop:
+The local `features/agents/` capability provides a provider-independent loop.
 
-1. Build model input from context policy and committed state.
+1. Build model input from the workflow-supplied prompt and context policy.
 2. Call an injected `ModelProvider`.
 3. Parse structured text/tool calls; validate tool arguments with Pydantic.
-4. Authorize tool use; record intent and attempt; execute via `ToolExecutor`.
+4. Authorize tool use, commit intent, and invoke the registered typed handler.
 5. Record actual tool results, errors and evidence in engine-owned state.
-6. Continue until final answer, step limit, time/cost limit, cancellation or failure.
+6. Continue until final answer, configured execution limit, cancellation, or failure.
 
 Use interfaces for provider capabilities (tool calling, structured output, streaming, context size and usage accounting). Fail clearly if an adapter does not support a required capability. Ensure streaming assemblers properly reconstruct tool calls before execution.
 
 **Tool contract:** `name`, `description`, `input_schema`, `output_schema` (when available), `execute`, permissions, timeout, retry/idempotency classification. Tools should be independently unit-testable. An LLM must never write trusted `tool_succeeded=True`; code records execution outcomes.
 
-The planned Phase 3 agent is a feature-owned node handler using injected ports and the shared run state machine. Persist tool intent/authorization before dispatch and receipts afterward. Durable history does not imply arbitrary agent-loop continuation: whole-node replay after effectful tools requires an explicit replay strategy preserving logical calls/results, otherwise pause for reconciliation.
+The Phase 3 agent is a feature-owned node handler using the shared run state machine. It commits authorized tool intent before dispatch and receipts afterward. SQLite recovery pauses an agent interrupted before its candidate commits. A saved candidate resumes at node validation. See the [agent feature docs](src/ortheon/features/agents/README.md).
 
 ---
 
@@ -288,7 +295,10 @@ Treat these as related but different operations:
 - **Compaction:** remove, replace or compress model-facing context (e.g. stale tool payloads, redundant messages) to fit a token budget.
 - **Checkpointing:** persist exact workflow progress and outputs; not interchangeable with summarization.
 
-The planned `features/context/` capability should accept a configurable `ContextPolicy` with utilization threshold, recent-message window, token budgeting, summary provider and protected segments.
+Phase 3 implements `ContextPolicy` with a recent-exchange window, a byte limit,
+an optional input token counter, and an optional summarizer. It preserves the
+prompt, instructions, schemas, and recent tool-call/result pairs. More general
+context strategies remain part of the target architecture.
 
 **Critical invariants:**
 
@@ -338,18 +348,16 @@ Use `mount_ortheon(api, runtime, workflows, authorize=dependency, prefix="/orthe
 POST /ortheon/runs                  start a run
 GET  /ortheon/runs/{run_id}         status + metadata
 GET  /ortheon/runs/{run_id}/events  SSE event stream
-POST /ortheon/runs/{run_id}/execute drive existing eligible run
-POST /ortheon/runs/{run_id}/resolve record a recovery decision
 POST /ortheon/runs/{run_id}/cancel  request cancellation
 POST /ortheon/runs/{run_id}/resume  resume eligible run
 GET  /ortheon/runs/{run_id}/checkpoints  checkpoint metadata
 ```
 
-HTTP only translates commands/queries; it must not implement workflow decisions. Protect mounted routes through explicit authn/authz configuration; never silently expose administrative routes on public interfaces. Use bounded SSE buffers and replay cursors for reconnection.
+The router owns admission and delivery of HTTP commands. The runtime owns workflow transitions. The application supplies authentication and authorization for every route. SSE reads bounded pages of committed lifecycle events and uses per-run sequence cursors. Dedicated execution dispatch and effect resolution endpoints depend on their corresponding runtime features. See the [FastAPI host guide](src/ortheon/hosts/fastapi/README.md).
 
 ### Task brokers and workers
 
-`TaskBroker` is a Phase 5 feature-owned port; the local runtime calls its executor directly and does not require an `InProcessBroker`. Queue messages carry **run/node/attempt identifiers**, not entire mutable execution state. Workers claim tasks from the authoritative database, run the executor, and commit results; the broker merely delivers work. Before Phase 5, define ack/retry/dead-letter semantics, lease expiry, fencing, worker shutdown and cancellation propagation.
+`TaskBroker` is a feature-owned port. Queue messages carry run UUIDs. The relay uses a PostgreSQL dispatch outbox, and workers claim a run before the existing runtime resumes at its checkpoint. PostgreSQL fences execution writes by lease token and revision. The [distributed guide](src/ortheon/features/distributed/README.md) documents acknowledgement, redelivery, dead letters, and cancellation.
 
 RabbitMQ is a feature connector / optional integration, **not** a dependency required to import or use Ortheon.
 
@@ -384,6 +392,7 @@ ortheon/
 │   │   │   ├── Map.md
 │   │   │   ├── Traces.md
 │   │   │   ├── compiler.py
+│   │   │   ├── parallel.py                # Join inputs and state reducers
 │   │   │   ├── scheduler.py
 │   │   │   ├── service.py                  # Engine command/use-case boundary
 │   │   │   ├── recovery.py
@@ -410,8 +419,7 @@ ortheon/
 │   │   ├── evaluation/                    # Validators, eval runners, optional judges
 │   │   ├── observability/                 # Event projections, traces, redaction
 │   │   ├── security/                      # Policy, authorization, approvals
-│   │   ├── distributed/                   # Later: task/lease orchestration
-│   │   └── multi_agent/                   # Later: subagent coordination
+│   │   └── distributed/                   # Task and lease orchestration
 │   ├── foundations/                       # Only proven cross-feature mechanisms
 │   │   └── __init__.py
 │   └── hosts/
@@ -420,7 +428,7 @@ ortheon/
 │       │   └── composition.py             # local_runtime() and dependency wiring
 │       ├── cli/                           # argparse/Typer CLI adapters
 │       ├── fastapi/                       # Optional REST + SSE adapter
-│       └── worker/                        # Later: worker entrypoint
+│       └── worker/                        # PostgreSQL and RabbitMQ composition
 ├── tests/
 │   ├── core/
 │   ├── features/
@@ -514,27 +522,31 @@ finally:
 - Classify interrupted attempts and resume safe work through the same execution driver.
 - Acceptance: restart does not repeat committed work; safe replay, confirmed outcomes, and uncertain effects are distinguished; concurrent ownership fails explicitly.
 
-### Phase 3 — Agents, context, evaluation, and developer experience (planned)
+### Phase 3 — Local agents and context (implemented)
 
 - Add a provider-neutral model/tool loop as an ordinary engine-owned node, with authorization, schema validation, bounded execution, and an effect journal.
-- Add context budgets, summarization, compaction, and context-only mutation guarantees.
-- Expand deterministic evaluations and inspection; add a CLI, optional model judges, and telemetry exporters only as separate slices.
+- Add context budgets, optional summarization, paired exchange compaction, and journal inspection.
+- Keep deterministic node gates in the execution lifecycle. Expanded evaluation, CLI inspection, model judges, and telemetry exporters are separate slices.
 - Acceptance: tool success comes from verified execution evidence; compaction cannot change authoritative state; invalid tool calls fail safely; all agent work uses the graph lifecycle.
 
-### Phase 4 — Optional FastAPI integration (planned)
+### Phase 4 — Optional FastAPI integration (implemented)
 
 - Mount run-management routes and SSE streaming behind configurable authentication/authorization.
+- Acknowledge admitted work after initial commit or checkpoint load. Inspect committed metadata and stream ordered lifecycle events with a reconnect cursor.
 - Acceptance: create/cancel/inspect/reconnect to a run over HTTP without embedding runtime logic in API handlers.
 
-### Phase 5 — Distributed execution (planned)
+### Phase 5 — Distributed execution (implemented, service verification pending)
 
-- Add PostgreSQL store, RabbitMQ adapter, workers, leases, delivery retries, outbox and idempotency/recovery policies.
+- Use PostgreSQL for atomic checkpoints, a dispatch outbox, and fenced worker leases. Deliver run UUIDs through RabbitMQ and resume through the existing engine.
 - Acceptance: kill a worker mid-run; completed work remains committed, pending work resumes, duplicate delivery does not produce duplicate committed node transitions; test uncertain external side effects separately.
+- [Verification](src/ortheon/features/distributed/Traces.md) records executed checks and the PostgreSQL/RabbitMQ acceptance tests configured for CI.
 
-### Phase 6 — Advanced graphs and multi-agent workflows (planned)
+### Phase 6 — Advanced graphs and multi-agent workflows (implemented)
 
-- Add bounded cycles, parallel fan-out/fan-in, deterministic reducers, subagent isolation and per-run budgets.
-- Acceptance: parallel merges are deterministic; cyclic workflows cannot run forever; cancellation propagates; agents are observable through a single run trace.
+- Compile explicitly bounded cycles into distinct invocations and run explicit parallel groups through the existing execution lifecycle.
+- Reduce outputs and state in declaration order. Bound attempt starts and branch concurrency per run.
+- Compose ordinary agent nodes as isolated subagents. Branch attempts and evidence appear in one run trace.
+- [Verification](src/ortheon/features/execution/Traces.md#phase-6-verification) records loop, merge, cancellation, and recovery checks.
 
 ### Quality bar (all phases)
 

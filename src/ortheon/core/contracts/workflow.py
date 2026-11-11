@@ -9,6 +9,7 @@ from typing import Protocol, cast
 
 from pydantic import ValidationError
 
+from ortheon.core.contracts.run import AttemptEvidence
 from ortheon.core.contracts.values import (
     JsonValue,
     validate_value,
@@ -36,6 +37,15 @@ class ExecutionContext:
     node_id: str
     attempt_id: str
     state: Mapping[str, JsonValue]
+    _publish_evidence: Callable[[AttemptEvidence], Awaitable[None]] | None = field(
+        default=None, kw_only=True, repr=False, compare=False
+    )
+
+    async def record_evidence(self, record: AttemptEvidence) -> None:
+        """Append evidence through the engine while this invocation is active."""
+        if self._publish_evidence is None:
+            raise ContractError("Evidence requires an active runtime invocation.")
+        await self._publish_evidence(record)
 
 
 @dataclass(frozen=True, slots=True)
@@ -99,8 +109,9 @@ class NodeSpec(Protocol):
 class Node[I, O]:
     """An async operation with strict schemas and optional deterministic gates.
 
-    A router selects one of ``successors``. Without a router, exactly one successor
-    is allowed for nonterminal nodes. ``effect`` is a caller assertion, not a sandbox.
+    A router selects one of ``successors``. A nonterminal node without a router
+    has one successor or serves as a declared parallel fork. The caller declares
+    whether replay could repeat an external effect.
     """
 
     id: str
@@ -162,8 +173,47 @@ class Node[I, O]:
 
 
 @dataclass(frozen=True, slots=True)
+class ParallelGroup:
+    """Run the declared branches concurrently and reduce results in declaration order."""
+
+    fork: str
+    branches: tuple[str, ...]
+    join: str
+    reduce_outputs: Callable[[tuple[object, ...]], object]
+    state_reducers: Mapping[str, Callable[[tuple[JsonValue, ...]], JsonValue]] = field(
+        default_factory=dict, kw_only=True
+    )
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "branches", tuple(self.branches))
+        object.__setattr__(self, "state_reducers", MappingProxyType(dict(self.state_reducers)))
+
+
+@dataclass(frozen=True, slots=True)
+class Loop:
+    """Allow a back edge from ``repeat_from`` to ``entry`` up to a total iteration limit."""
+
+    entry: str
+    repeat_from: str
+    max_iterations: int
+
+
+@dataclass(frozen=True, slots=True)
+class RunLimits:
+    """Bound handler dispatches (including replays) and concurrent parallel branches."""
+
+    max_attempts: int
+    max_parallelism: int = 4
+
+    def __post_init__(self) -> None:
+        for count in (self.max_attempts, self.max_parallelism):
+            if type(count) is not int or count < 1:
+                raise ValueError("Run limits must be positive integers.")
+
+
+@dataclass(frozen=True, slots=True)
 class Workflow:
-    """A versioned single-entry graph; compilation rejects cycles and parallel fan-out."""
+    """A versioned single-entry graph with optional parallel groups and bounded loops."""
 
     id: str
     nodes: tuple[NodeSpec, ...]
@@ -171,10 +221,15 @@ class Workflow:
     terminals: frozenset[str]
     input_schema: type[object]
     version: str = "1"
+    parallel_groups: tuple[ParallelGroup, ...] = field(default=(), kw_only=True)
+    loops: tuple[Loop, ...] = field(default=(), kw_only=True)
+    limits: RunLimits | None = field(default=None, kw_only=True)
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "nodes", tuple(self.nodes))
         object.__setattr__(self, "terminals", frozenset(self.terminals))
+        object.__setattr__(self, "parallel_groups", tuple(self.parallel_groups))
+        object.__setattr__(self, "loops", tuple(self.loops))
 
 
 @dataclass(frozen=True, slots=True)
@@ -184,6 +239,12 @@ class CompiledWorkflow:
     workflow: Workflow
     nodes: Mapping[str, NodeSpec]
     fingerprint: str
+    routes: Mapping[tuple[str, str], str | None] = field(default_factory=dict)
+    forks: Mapping[str, ParallelGroup] = field(default_factory=dict)
+    joins: Mapping[str, ParallelGroup] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "nodes", MappingProxyType(dict(self.nodes)))
+        object.__setattr__(self, "routes", MappingProxyType(dict(self.routes)))
+        object.__setattr__(self, "forks", MappingProxyType(dict(self.forks)))
+        object.__setattr__(self, "joins", MappingProxyType(dict(self.joins)))

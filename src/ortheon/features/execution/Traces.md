@@ -101,6 +101,45 @@ Checkpoint event sequence: 16
 
 ## Known gaps
 
-External-effect reconciliation, failure retries, agents, parallel execution,
-telemetry exporters, and network hosts are future work. SQLite tests exercised
+External-effect reconciliation, failure retries, and telemetry exporters are
+future work. SQLite tests exercised
 local files and competing processes on Linux. Cancellation is cooperative.
+The [Phase 3 agent traces](../agents/Traces.md) cover the evidence append boundary
+and its interaction with SQLite recovery.
+The [Phase 4 FastAPI traces](../../hosts/fastapi/Traces.md) cover runtime
+admission and paged event reads through the optional HTTP host.
+
+## Phase 6 verification
+
+Verified on 2026-11-11 on Linux.
+
+| Check | Observed |
+|---|---|
+| `python -m pytest -q` on Python 3.14.4 | 178 passed, 4 service tests skipped |
+| `python -m pytest -q` on Python 3.15.2 | 178 passed, 4 service tests skipped |
+| Ruff 0.17.4 lint and format | Passed. 71 Python files formatted. |
+| `uv lock --check --offline` | Passed. 36 packages resolved. |
+| Basic, SQLite, and scripted tool examples | All ran successfully on Python 3.14.4. |
+| `python examples/parallel_agents.py` | Both reviewers returned and published evidence in one run. |
+| Locked all-extras sync | Blocked by an uncached aio-pika wheel and unavailable registry DNS. |
+| `python -m mypy` | Blocked because mypy is unavailable. |
+| `uv build --offline` | Blocked because Hatchling is unavailable in the cache. |
+
+Tests ran from the source tree with the asyncio wakeup harness described under
+Phase 2. Python 3.14.4 used system Pydantic 2.12.5 and cached pure-Python HTTP
+dependencies. Python 3.15.2 used Pydantic 2.14.3. The PostgreSQL and RabbitMQ
+tests require service configuration, and this environment denied Docker access.
+
+```text
+Testing: Verify the rollback path.
+Operations: Monitor error rates during rollout.
+Model evidence in one run: operations, testing
+```
+
+The [advanced graph tests](../../../../tests/features/execution/test_advanced_graphs.py)
+exercise loop exits, limit failures, loop and group composition, ordered
+reductions despite reversed completion order, reduction failures, branch
+concurrency and replay budgets, sibling cleanup, and isolated agent evidence.
+SQLite tests force transactional failures and verify atomic join readiness,
+saved-candidate recovery, pure replay, uncertain-effect pauses, and reads of
+sequential checkpoints that predate the parallel field.

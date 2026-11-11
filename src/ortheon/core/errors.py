@@ -1,5 +1,7 @@
 """Public failure categories; persisted failures contain categories, never payloads."""
 
+from ortheon.core.contracts.run import FailureCode
+
 
 class OrtheonError(Exception):
     """Base exception for framework errors."""
@@ -45,6 +47,10 @@ class RunNotFound(PersistenceError):
     """The requested run is not present in this store."""
 
 
+class LeaseLostError(PersistenceError):
+    """The worker no longer holds the current unexpired lease for the run."""
+
+
 class StoreOwnershipError(PersistenceError):
     """Another connection holds the SQLite database lock."""
 
@@ -63,6 +69,14 @@ class RuntimeClosedError(OrtheonError):
 
 class NodeTimeoutError(OrtheonError):
     """A handler exceeded its configured cooperative execution deadline."""
+
+
+class AgentExecutionError(OrtheonError):
+    """A classified model, context, or tool failure."""
+
+    def __init__(self, code: FailureCode, message: str) -> None:
+        self.code = code
+        super().__init__(message)
 
 
 class RunExecutionError(OrtheonError):

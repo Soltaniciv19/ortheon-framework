@@ -1,9 +1,13 @@
 """Pure guards for engine-proposed transitions and atomic aggregates."""
 
+from dataclasses import replace
+
 from ortheon.core.contracts.run import (
     AttemptStatus,
     EventDraft,
     EventKind,
+    EvidenceKind,
+    FailureCode,
     NodeAttempt,
     NodeStatus,
     RunStatus,
@@ -93,6 +97,13 @@ _ATTEMPT_NODE_STATES = {
     AttemptStatus.UNCERTAIN: {NodeStatus.SUSPENDED},
 }
 
+_EVIDENCE_EVENTS = {
+    EvidenceKind.MODEL_RESPONSE: EventKind.MODEL_RESPONSE,
+    EvidenceKind.TOOL_INTENT: EventKind.TOOL_INTENT,
+    EvidenceKind.TOOL_SUCCEEDED: EventKind.TOOL_SUCCEEDED,
+    EvidenceKind.TOOL_UNVERIFIED: EventKind.TOOL_UNVERIFIED,
+}
+
 
 def guard_run_transition(before: RunStatus, after: RunStatus) -> None:
     """Reject every run transition not explicitly supported by this slice."""
@@ -119,8 +130,16 @@ def validate_commit(
 ) -> None:
     """Check aggregate invariants and require exactly the resulting lifecycle events."""
     validate_snapshot(after)
+    if before is not None and any(event.kind in _EVIDENCE_EVENTS.values() for event in events):
+        _validate_evidence_commit(before, after, events)
+        return
     if before is None:
-        if after.status != RunStatus.CREATED or after.revision != 0 or after.attempts:
+        if (
+            after.status != RunStatus.CREATED
+            or after.revision != 0
+            or after.attempts
+            or after.parallel_branches
+        ):
             raise StateTransitionError("New runs must be CREATED at revision zero without attempts")
         if any(node.status not in {NodeStatus.PENDING, NodeStatus.READY} for node in after.nodes):
             raise StateTransitionError("A new run can contain only pending and ready nodes")
@@ -150,10 +169,12 @@ def validate_snapshot(run: WorkflowRun) -> None:
         for node in run.nodes
         if node.status in {NodeStatus.READY, NodeStatus.RUNNING, NodeStatus.VALIDATING}
     ]
-    if len(eligible) > 1:
-        raise StateTransitionError("Only one node may be eligible or active")
     suspended = [node.node_id for node in run.nodes if node.status == NodeStatus.SUSPENDED]
-    if run.status in {RunStatus.CREATED, RunStatus.RUNNING}:
+    if run.parallel_branches:
+        _validate_parallel(run, {node.node_id for node in eligible}, set(suspended))
+    elif len(eligible) > 1:
+        raise StateTransitionError("Only one node may be eligible or active")
+    elif run.status in {RunStatus.CREATED, RunStatus.RUNNING}:
         if len(eligible) != 1 or run.cursor != eligible[0].node_id:
             raise StateTransitionError("An active run cursor must identify its only eligible node")
     elif run.status in _TERMINAL_RUNS:
@@ -167,7 +188,8 @@ def validate_snapshot(run: WorkflowRun) -> None:
     if suspended and run.status != RunStatus.PAUSED:
         raise StateTransitionError("Suspended nodes require a paused run")
     if (
-        run.attempts
+        not run.parallel_branches
+        and run.attempts
         and run.attempts[-1].status
         in {
             AttemptStatus.RUNNING,
@@ -175,7 +197,7 @@ def validate_snapshot(run: WorkflowRun) -> None:
             AttemptStatus.INTERRUPTED,
             AttemptStatus.UNCERTAIN,
         }
-        and run.status != RunStatus.CANCELLED
+        and run.status not in _TERMINAL_RUNS
         and run.attempts[-1].node_id != run.cursor
     ):
         raise StateTransitionError("The latest unfinished node attempt must match the cursor")
@@ -190,14 +212,20 @@ def validate_snapshot(run: WorkflowRun) -> None:
             raise StateTransitionError("A completed run contains failed or cancelled work")
         if not any(node.output_json == run.output_json for node in run.nodes):
             raise StateTransitionError("Run output must reference a committed node result")
-    if run.status == RunStatus.FAILED and not any(
-        attempt.failure == run.failure for attempt in run.attempts
-    ):
-        raise StateTransitionError("Run failure must match a failed attempt")
+    if run.failure is not None:
+        if run.failure.code is FailureCode.RUN_BUDGET:
+            if run.failure.node_id not in node_ids:
+                raise StateTransitionError("Budget exhaustion must identify undispatched work")
+        elif not any(attempt.failure == run.failure for attempt in run.attempts):
+            raise StateTransitionError("Run failure must match a failed attempt")
     for node in run.nodes:
         if node.status == NodeStatus.FAILED and run.status != RunStatus.FAILED:
             raise StateTransitionError("Node failure must atomically fail the run")
-        if node.status == NodeStatus.CANCELLED and not run.cancel_requested:
+        if (
+            node.status == NodeStatus.CANCELLED
+            and not run.cancel_requested
+            and run.status != RunStatus.FAILED
+        ):
             raise StateTransitionError("Node cancellation requires committed cancellation intent")
         if (node.output_json is not None) != (node.status == NodeStatus.COMPLETED):
             raise StateTransitionError("Only completed nodes have committed outputs")
@@ -216,6 +244,24 @@ def validate_snapshot(run: WorkflowRun) -> None:
             or node.output_json != attempt.output_json
         ):
             raise StateTransitionError("Node state and attempt evidence disagree")
+
+
+def _validate_parallel(run: WorkflowRun, eligible: set[str], suspended: set[str]) -> None:
+    branches = set(run.parallel_branches)
+    states = {node.node_id: node.status for node in run.nodes}
+    if (
+        run.status not in {RunStatus.RUNNING, RunStatus.CANCELLING, RunStatus.PAUSED}
+        or len(branches) < 2
+        or len(branches) != len(run.parallel_branches)
+        or not branches <= states.keys()
+        or run.cursor in branches
+        or states.get(run.cursor or "") is not NodeStatus.PENDING
+        or not (eligible | suspended) <= branches
+        or any(states[node] is not NodeStatus.COMPLETED for node in branches - eligible - suspended)
+        or (run.status is RunStatus.PAUSED and not suspended)
+        or not (eligible or suspended)
+    ):
+        raise StateTransitionError("Invalid active parallel group or join cursor")
 
 
 def _latest_attempts(
@@ -264,6 +310,76 @@ def _validate_attempt(attempt: NodeAttempt) -> None:
         AttemptStatus.UNCERTAIN,
     } and (attempt.candidate_json is not None or attempt.candidate_state_json is not None):
         raise StateTransitionError("An attempt interrupted before validation has no candidate")
+    if attempt.evidence:
+        _validate_evidence(attempt)
+
+
+def _validate_evidence(attempt: NodeAttempt) -> None:
+    call_ids: set[str] = set()
+    previous = None
+    for record in attempt.evidence:
+        if (record.payload_json is None) != (record.kind is EvidenceKind.TOOL_UNVERIFIED):
+            raise StateTransitionError("Evidence payload does not match its kind")
+        if record.kind is EvidenceKind.MODEL_RESPONSE:
+            if previous is not None and previous.kind is not EvidenceKind.TOOL_SUCCEEDED:
+                raise StateTransitionError("A model turn requires a completed prior tool call")
+        else:
+            if not record.call_id or previous is None or record.call_id != previous.call_id:
+                raise StateTransitionError("Tool evidence requires the matching preceding record")
+            if record.kind is EvidenceKind.TOOL_INTENT:
+                if previous.kind is not EvidenceKind.MODEL_RESPONSE or record.call_id in call_ids:
+                    raise StateTransitionError("Tool intent requires a new model call ID")
+                call_ids.add(record.call_id)
+            elif previous.kind is not EvidenceKind.TOOL_INTENT:
+                raise StateTransitionError("A tool outcome requires committed intent")
+        previous = record
+    if attempt.candidate_json is not None and (
+        previous is None
+        or previous.kind is not EvidenceKind.MODEL_RESPONSE
+        or previous.call_id is not None
+    ):
+        raise StateTransitionError("An agent candidate requires a final model response")
+
+
+def _validate_evidence_commit(
+    before: WorkflowRun, after: WorkflowRun, events: tuple[EventDraft, ...]
+) -> None:
+    if len(events) != 1 or len(after.attempts) != len(before.attempts):
+        raise StateTransitionError("Evidence requires exactly one event and one append")
+    index = next(
+        (
+            i
+            for i, attempt in enumerate(before.attempts)
+            if attempt.attempt_id == events[0].attempt_id
+        ),
+        None,
+    )
+    if index is None:
+        raise StateTransitionError("Evidence requires an existing attempt")
+    previous, current = before.attempts[index], after.attempts[index]
+    if (
+        before.status is not RunStatus.RUNNING
+        or previous.status is not AttemptStatus.RUNNING
+        or len(current.evidence) != len(previous.evidence) + 1
+        or current.evidence[:-1] != previous.evidence
+        or after
+        != replace(
+            before,
+            revision=before.revision + 1,
+            attempts=(
+                *before.attempts[:index],
+                replace(previous, evidence=current.evidence),
+                *before.attempts[index + 1 :],
+            ),
+        )
+    ):
+        raise StateTransitionError("Evidence can only append one record to the active attempt")
+    if events != (
+        EventDraft(
+            _EVIDENCE_EVENTS[current.evidence[-1].kind], current.node_id, current.attempt_id
+        ),
+    ):
+        raise StateTransitionError("Evidence requires its matching lifecycle event")
 
 
 def _validate_changes(before: WorkflowRun, after: WorkflowRun) -> None:
@@ -291,6 +407,16 @@ def _validate_changes(before: WorkflowRun, after: WorkflowRun) -> None:
         raise StateTransitionError("Run identity, input, and node definitions are immutable")
     if before.status != after.status:
         guard_run_transition(before.status, after.status)
+    _validate_parallel_change(before, after)
+    if after.failure is not None and after.failure.code is FailureCode.RUN_BUDGET:
+        if (
+            not any(
+                node.node_id == after.failure.node_id and node.status is NodeStatus.READY
+                for node in before.nodes
+            )
+            or before.attempts != after.attempts
+        ):
+            raise StateTransitionError("Budget exhaustion can only reject undispatched work")
     completed_outputs: list[bytes | None] = []
     for old_node, new_node in zip(before.nodes, after.nodes, strict=True):
         if old_node.status != new_node.status:
@@ -299,6 +425,22 @@ def _validate_changes(before: WorkflowRun, after: WorkflowRun) -> None:
                 raise StateTransitionError("Cancellation intent must commit without node changes")
             if before.status == RunStatus.CANCELLING and new_node.status != NodeStatus.CANCELLED:
                 raise StateTransitionError("Cancellation intent prevents further node execution")
+            if (
+                new_node.status is NodeStatus.CANCELLED
+                and not after.cancel_requested
+                and not (
+                    after.status is RunStatus.FAILED
+                    and (
+                        old_node.node_id in before.parallel_branches
+                        or (
+                            after.failure is not None
+                            and after.failure.code is FailureCode.RUN_BUDGET
+                            and old_node.node_id == after.failure.node_id
+                        )
+                    )
+                )
+            ):
+                raise StateTransitionError("Only failure cleanup may cancel without intent")
             if new_node.status == NodeStatus.COMPLETED:
                 completed_outputs.append(new_node.output_json)
         elif old_node != new_node:
@@ -312,8 +454,8 @@ def _validate_changes(before: WorkflowRun, after: WorkflowRun) -> None:
     for old_attempt, new_attempt in zip(before.attempts, after.attempts, strict=False):
         _validate_attempt_change(old_attempt, new_attempt)
     for attempt in after.attempts[len(before.attempts) :]:
-        if attempt.status != AttemptStatus.RUNNING:
-            raise StateTransitionError("New attempts must begin RUNNING")
+        if attempt.status != AttemptStatus.RUNNING or attempt.evidence:
+            raise StateTransitionError("New attempts must begin RUNNING without evidence")
         if not any(
             node.node_id == attempt.node_id and node.status == NodeStatus.READY
             for node in before.nodes
@@ -323,11 +465,41 @@ def _validate_changes(before: WorkflowRun, after: WorkflowRun) -> None:
         raise StateTransitionError("Cancellation intent prevents new attempts")
 
 
+def _validate_parallel_change(before: WorkflowRun, after: WorkflowRun) -> None:
+    if before.parallel_branches == after.parallel_branches:
+        if before.parallel_branches and (
+            before.cursor != after.cursor or before.state_json != after.state_json
+        ):
+            raise StateTransitionError("A parallel group cannot change its join or shared state")
+        return
+    old_states = {node.node_id: node.status for node in before.nodes}
+    new_states = {node.node_id: node.status for node in after.nodes}
+    if not before.parallel_branches:
+        if new_states.get(before.cursor or "") is NodeStatus.COMPLETED and all(
+            old_states[node] is NodeStatus.PENDING and new_states[node] is NodeStatus.READY
+            for node in after.parallel_branches
+        ):
+            return
+    elif not after.parallel_branches:
+        if after.status in {RunStatus.FAILED, RunStatus.CANCELLED}:
+            return
+        if (
+            before.cursor == after.cursor
+            and after.state_json == before.state_json
+            and new_states.get(after.cursor or "") is NodeStatus.READY
+            and all(new_states[node] is NodeStatus.COMPLETED for node in before.parallel_branches)
+        ):
+            return
+    raise StateTransitionError("A parallel group must open at its fork and close at its join")
+
+
 def _validate_attempt_change(before: NodeAttempt, after: NodeAttempt) -> None:
     if before == after:
         return
     if before.status in _TERMINAL_ATTEMPTS:
         raise StateTransitionError("Terminal attempts are immutable")
+    if before.evidence != after.evidence:
+        raise StateTransitionError("Attempt evidence requires its matching lifecycle event")
     if (before.attempt_id, before.node_id, before.number, before.input_json) != (
         after.attempt_id,
         after.node_id,

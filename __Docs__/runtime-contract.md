@@ -1,19 +1,25 @@
 # Ortheon runtime contract
 
-Status: Adopted for the Phase 1 and Phase 2 implementation scope.\
+Status: Adopted for Phases 1–6.\
 Author: Codex.\
 Date: 2026-11-11.  
 Owner: Execution feature maintainers.
 
-This document defines the in-memory and durable local runtimes.
+This document defines local and distributed runtime semantics.
 [ARCHITECTURE.md](../ARCHITECTURE.md) describes the larger target.
-See [ADR 0001](adr/0001-initial-runtime.md), [ADR 0002](adr/0002-sqlite-recovery.md), and
-[execution evidence](../src/ortheon/features/execution/Traces.md) for verification.
+See [ADR 0001](adr/0001-initial-runtime.md), [ADR 0002](adr/0002-sqlite-recovery.md),
+[ADR 0003](adr/0003-agent-evidence.md), [ADR 0004](adr/0004-fastapi-host.md),
+[ADR 0005](adr/0005-distributed-execution.md), and
+[ADR 0006](adr/0006-bounded-workflow-graphs.md).
+See verification for [execution](../src/ortheon/features/execution/Traces.md),
+[agents](../src/ortheon/features/agents/Traces.md),
+[FastAPI](../src/ortheon/hosts/fastapi/Traces.md), and
+[distributed execution](../src/ortheon/features/distributed/Traces.md).
 
 ## 1. Scope and authority
 
-Python 3.14 or newer is required. One execution engine drives asynchronous,
-sequential workflows and conditional routes that choose exactly one successor.
+Python 3.14 or newer is required. One execution engine drives asynchronous
+sequential paths, conditional routes, bounded loops, and parallel groups.
 Core defines immutable records and transition guards. The engine validates inputs,
 executes handlers, selects routes, and proposes transitions. The store checks
 revision and aggregate invariants and atomically publishes the proposal; it never
@@ -22,8 +28,8 @@ schedules work or decides a route.
 Handlers declare `Effect.PURE` (the default) or `Effect.EXTERNAL`. The declaration
 is the author's responsibility. Declare external effects whenever replay could
 repeat a side effect. Handlers must cooperate with cancellation and keep the
-event loop responsive. Automatic retries for execution failures, effect
-reconciliation, agent loops, parallel nodes, and cycles are outside this slice.
+event loop responsive. Recovery replays interrupted pure attempts as described
+in section 6. Applications own reconciliation of uncertain effects.
 
 ## 2. Definitions and data
 
@@ -40,13 +46,12 @@ are validated before a handler may execute; handler output and postconditions
 must pass before completion can commit.
 
 The compiler rejects duplicate or missing IDs, invalid or duplicate edges,
-unreachable nodes, cycles, implicit terminals, successors from a terminal, and
-multiple successors without a router. Workflow input and entry input schemas
-must be the same class; each source output and successor input schema must be
-the same class. This conservative rule avoids speculative coercion or binding
-rules. A selected successor receives its predecessor's entire validated output.
-Alternative branches may converge; they never execute in parallel. A router must
-return exactly one declared successor. Authors must make routers deterministic.
+unreachable nodes, undeclared cycles, implicit terminals, successors from a
+terminal, and multiple successors without a router or parallel declaration.
+Workflow and entry input schemas must match exactly. Each ordinary edge binds
+the predecessor's entire validated output to a successor with the same schema
+class. A router must deterministically return one declared successor. Section
+11 specifies parallel join inputs and loop routing.
 
 State begins as an empty JSON object. Each node declares `state_keys`; a
 `NodeResult` may replace only those top-level keys. Replacements take effect in
@@ -56,7 +61,7 @@ state. Persisted values use immutable JSON bytes, and decoding creates separate
 objects, so retained application references cannot rewrite history.
 
 The graph fingerprint covers the declared graph, schemas, and policies. Authors
-must change `Workflow.version` when handlers, validators, conditions, or routers
+must change `Workflow.version` when handlers, validators, conditions, routers, or reducers
 change. The version supplies the code identity because the fingerprint covers
 declarations and schema structure.
 
@@ -96,6 +101,15 @@ or replace an already active driver. It follows the same result, failure, and
 cancellation semantics as `run`. A terminal run is available through `inspect`;
 attempting to resume it raises `RecoveryError`.
 
+Both commands can signal a fresh caller-supplied `admitted` event. `run` sets
+it after creation commits, and `resume` sets it after a compatible, eligible
+checkpoint loads. Admission precedes the execution outcome, which is still
+returned or raised by the command. `read_events(run_id, after=..., limit=...)`
+returns an ordered page strictly after the given sequence plus the latest
+committed event from the same read. Built-in stores provide paged reads.
+Existing injected stores can supply the optional `RunEventReader` capability
+or continue to implement `get`, from which the runtime projects the page.
+
 ## 4. State machines and guards
 
 Unlisted transitions are forbidden. An unchanged status is permitted only as
@@ -118,14 +132,14 @@ Run terminals are `COMPLETED`, `FAILED`, and `CANCELLED`. Node terminals are
 `COMPLETED`, `FAILED`, `SKIPPED`, and `CANCELLED`. Attempt terminals are
 `SUCCEEDED`, `FAILED`, `CANCELLED`, `INTERRUPTED`, and `UNCERTAIN`. Only an
 `INTERRUPTED` attempt permits another attempt on its node. Replay preserves its
-input and appends a new identity and consecutive attempt number. A paused run
-has one suspended node and an uncertain attempt and requires reconciliation.
+input and appends a new identity and consecutive attempt number. A paused run has at least one suspended node and an uncertain attempt. The
+parallel cursor and recovery rules are defined in section 11.
 
 A successful node has a succeeded attempt and a committed output. JSON `null`
 is a valid output, distinct from an absent output. A running or validating node
 has exactly one corresponding active attempt. Failed or cancelled runs cannot
 report successful run output. Completion, successor readiness, selected cursor,
-and state replacements commit together. Nodes on unselected paths are skipped
+and sequential state replacements commit together. Nodes on unselected paths are skipped
 when the run completes.
 
 ## 5. Checkpoint boundaries and atomicity
@@ -140,6 +154,7 @@ are fields in that aggregate, not independently writable stores.
 | Creation | Run identity, input, initial node states, empty state |
 | Start/schedule | Run running; selected node ready |
 | Attempt start | Node running; new running attempt |
+| Attempt evidence | One append to the running attempt; matching event and new checkpoint |
 | Handler return | Node and attempt validating; serialized provisional candidate |
 | Success | Validated output, succeeded attempt, completed node, state replacements, successor or terminal result |
 | Failure | Classified failure, failed active attempt/node, failed run |
@@ -162,6 +177,7 @@ Ortheon with SQLite's application ID and stores JSON-encoded aggregates and
 ordered event rows. Unsupported versions and nonempty foreign databases are
 rejected. A rejected revision, invalid transition, serialization failure, or
 failed transaction leaves the previous checkpoint and event history intact.
+Phase 2 snapshots that omit attempt evidence load with an empty journal.
 
 ## 6. Recovery and effect boundaries
 
@@ -171,8 +187,8 @@ call `resume` with the matching workflow definition.
 | Committed boundary | Resume action |
 |---|---|
 | Created run or ready node | Start or continue at the committed cursor. Completed nodes retain their results and attempts. |
-| Running pure attempt without a candidate | Close the old attempt as interrupted, then replay from its recorded input with a new attempt. |
-| Running external attempt without a candidate | Atomically mark the attempt uncertain and pause the run. Raise `UncertainEffectError`. Further resume calls leave the paused snapshot intact. |
+| Running pure attempt without a candidate or journal | Close the old attempt as interrupted, then replay from its recorded input with a new attempt. |
+| Running external or journaled attempt without a candidate | Atomically mark the attempt uncertain and pause the run. Raise `UncertainEffectError`. Further resume calls leave the paused snapshot intact. |
 | Validating attempt with a candidate | Validate the saved output, run the postconditions and router, and commit the result or failure. The handler is not called again. |
 | Cancelling run | Finalize the recorded cancellation and raise `asyncio.CancelledError`. |
 | Completed, failed, or cancelled run | Preserve the confirmed workflow outcome for inspection. |
@@ -215,7 +231,165 @@ JSON values. Custom schema validators and serializers must be deterministic and
 support their JSON representation. Conditions and routers receive independent
 copies of the validated object; these copies do not rerun schema validators.
 
-## 8. Verification
+## 8. Agent nodes, tools, and context
+
+`Agent.node()` builds an external-effect node with string input and output.
+Its prompt comes from workflow input or a predecessor's validated output. It
+uses the same candidate commit, postconditions, and routing as other nodes.
+Update the workflow version when changing the agent's instructions, limits,
+adapter behavior, tool contracts, or policy. The graph fingerprint covers the
+node declaration.
+
+A `ModelProvider` supplies normalized turns. Each turn returns final text or a
+single tool proposal. Tools have unique registered names, strict Pydantic
+argument validation, and result validation. The policy must explicitly
+authorize the validated call before dispatch. An agent attempt executes tool
+calls sequentially and rejects duplicate call IDs within the attempt.
+
+| Evidence | Published boundary |
+|---|---|
+| `MODEL_RESPONSE` | Valid normalized provider response, including a proposed call ID when present |
+| `TOOL_INTENT` | Tool name and validated arguments after authorization, before invoking the tool |
+| `TOOL_SUCCEEDED` | Schema-valid handler result committed before the next model call |
+| `TOOL_UNVERIFIED` | Tool error, per-tool timeout, or rejected result while the attempt can still write evidence |
+
+Each append has a corresponding payload-free event and can only affect the
+current running attempt. The journal survives workflow failure, cancellation,
+and SQLite restart. A pending intent can mean interruption before dispatch or
+after an external effect. A tool's handler is responsible for verifying remote
+receipts where its business contract requires them. Run events and persisted
+failure codes contain categories and identifiers. Snapshot payloads contain
+the normalized turns, authorized arguments, and validated results.
+
+Agent limits bound model turns, tool calls, cooperative wall time, and the
+bytes of each accepted journal payload. The context policy retains the prompt,
+instructions, tool schemas, and the most recent complete tool exchanges.
+It can summarize dropped exchanges into a separate text field and enforce
+an input token budget with an injected counter. A byte limit applies to the
+normalized request. These limits apply at the framework boundary. Transport
+size and provider spending controls belong to the adapter. Model-facing
+projection leaves committed history and workflow state intact.
+
+## 9. HTTP delivery
+
+The optional FastAPI host requires an application-provided authorization
+dependency for all routes. It registers an explicit set of workflows and
+returns `202 Accepted` for creation and resume only after runtime admission.
+Request cancellation or SSE disconnection leaves admitted work under the
+router lifespan. Router shutdown cancels and joins its commands via the
+runtime before releasing a router-owned runtime context.
+
+Inspection and checkpoint responses come from the committed snapshot. SSE
+delivers committed events in sequence order, using the sequence as the frame
+ID and `Last-Event-ID` as an exclusive reconnect cursor. Streams end after
+the last event of a terminal or paused run. The HTTP host keeps no separate
+execution state or event history. See the
+[route contract](../src/ortheon/hosts/fastapi/README.md).
+
+## 10. Distributed delivery
+
+The optional PostgreSQL/RabbitMQ host uses the same guarded transitions and
+recovery rules. `distributed_client.submit` validates input, commits creation
+and a dispatch due time, and returns the run UUID. The relay reserves a due
+run before it publishes. It can publish the same UUID again until the run
+becomes terminal or paused. Broker deliveries carry only the UUID.
+
+Each worker claims one run with a token and a lease deadline based on the
+database clock. It resolves the registered workflow ID and version, and
+the runtime verifies the fingerprint. The PostgreSQL store checks the token
+and deadline under the same row lock as the revisioned execution commit.
+The commit atomically publishes the snapshot, checkpoint, and lifecycle
+events, and clears the due time when the run becomes terminal or paused.
+
+A worker acknowledges a delivery after settling or yielding its claim, or
+after a claim attempt finds no eligible work. Malformed messages and
+incompatible workflow deliveries go to the dead-letter queue. An unexpected
+worker or relay failure leaves the durable run eligible for recovery after
+the applicable deadline. A dropped PostgreSQL response can leave the caller
+unsure whether a commit succeeded. Inspect the run using its known UUID.
+
+The distributed client can commit cancellation intent at the current
+revision. A concurrent transition may win the revision and require a retry.
+Once intent commits, a stale handler cannot publish progress. The owning
+worker stops when it observes the new intent. The runtime finalizes the
+cancelling checkpoint under a valid lease. Shutdown of a worker interrupts
+its local driver and leaves the checkpoint eligible after lease expiry.
+Expired ownership fences writes. Code already dispatched may continue until
+it observes interruption, so external-effect recovery follows section 6.
+
+## 11. Advanced graphs and multi-agent workflows
+
+### Bounded loops
+
+`Workflow.loops` declares each back edge with `Loop(entry, repeat_from,
+max_iterations)`. Removing declared back edges must leave a DAG. A loop body
+contains the nodes on forward paths from the loop entry to its repeat source.
+Regions must be disjoint and admit entry only through their declared entry.
+A parallel group belongs entirely inside or entirely outside a loop region.
+
+Iteration one keeps the node's declared ID. Later iterations have generated
+invocation IDs such as `review#2`. The compiler rejects ID collisions. Routers
+return declared IDs and a selected repeat edge schedules the next invocation.
+Choosing that edge at the limit commits a `LOOP_LIMIT` failure. Each
+iteration has its own node records, attempts, and events. Recovery uses the
+committed invocation and does not reopen completed records.
+
+### Parallel groups
+
+A `ParallelGroup` declares a fork, an ordered tuple of at least two branch node
+IDs, a join, an output reducer, and optional state reducers. The fork lists
+the same successors in the same order and has no router. Each branch has
+only its fork as predecessor and its join as successor. The join has only
+these branches as predecessors. Groups can be chained by making a join the
+next group's fork.
+
+Fork completion atomically readies all branches and sets the cursor to the
+pending join. The checkpoint records the active branch IDs. Every branch
+receives a detached copy of the fork output and the same committed state.
+Attempts, evidence, validation, and successful branch outputs commit
+individually. A branch completion does not change shared state. The last
+successful branch readies the join atomically and clears the active group.
+
+The join attempt records the ordered branch output bundle. Its output reducer
+receives detached, typed outputs in branch declaration order. The returned
+value must satisfy the join input schema. The join handler's context combines
+the fork state with branch state replacements. Single-writer keys apply directly.
+For each multi-writer key, a declared reducer receives the values in branch
+order. An absent reducer, a reducer error, or invalid output produces
+`JOIN_REDUCTION` before join dispatch. The join's own replacements apply last.
+The merged state becomes authoritative only when join completion commits.
+Reducers must be synchronous, deterministic, nonblocking, and free of external
+effects because recovery can repeat them.
+
+Cancellation intent commits before work is signalled. Branch failure stops and
+joins siblings before committing run failure. Prior branch successes remain
+inspectable. A cancelled sibling may already have performed an external
+operation. Recovery validates saved candidates and replays only interrupted
+pure work. An interrupted external or journaled branch pauses the whole run
+and retains the state of its peers.
+
+### Run limits and agent isolation
+
+`Workflow.limits` accepts `RunLimits(max_attempts, max_parallelism)`.
+`max_attempts` counts every committed start, including replays and join starts.
+When the next invocation would exceed the budget, the engine commits
+`RUN_BUDGET` for the undispatched node without starting an attempt.
+`max_parallelism` caps concurrent branch work per run. The driver processes
+branches in bounded batches in the same process or worker. Without a supplied
+limit, the declared branch count bounds the group's concurrency.
+
+Use `Agent.node()` for subagents. Each attempt keeps independent model context,
+tool history, and journal. Their lifecycle and evidence events share one run
+ID and retain branch and attempt correlation. Applications own the behavior
+of provider, tool, and policy instances they choose to share. Per-agent limits
+still bound turns, tools, request context, and deadlines. Framework run limits
+count attempts and branch concurrency. Provider adapters own billing limits.
+
+The fingerprint includes loop declarations, branch order, reducer keys, and run
+limits when supplied. Prior definitions keep their fingerprint. Snapshots
+without the active branch field load as sequential checkpoints.
+
+## 12. Verification
 
 The execution feature's `Traces.md` records commands actually run and known gaps.
 Tests must cover successful sequential and conditional paths, invalid graphs,
@@ -224,3 +398,14 @@ records, atomic rejection, revision races, cancellation, timeout, and failure
 before completion commit. Import checks enforce the documented dependency
 boundaries. Durable tests cover cross-process ownership, transaction rollback,
 restart and resume, workflow compatibility, and interrupted-attempt classification.
+Agent tests cover strict tool boundaries, evidence ordering and atomicity,
+context isolation, cancellation, deadlines, and recovery with journaled work.
+Host tests cover authorization, validation, admission rejection, cancellation,
+shutdown, cursor replay, disconnection, and resume against a reopened SQLite file.
+Distributed acceptance tests cover PostgreSQL rollback, competing reservations
+and claims, stale lease rejection, cancellation races, worker process death,
+duplicate RabbitMQ delivery, and uncertain external effects.
+
+Phase 6 tests cover loop exits and exhaustion, declaration-ordered joins,
+attempt budgets, sibling cleanup, per-agent evidence, and atomic branch and
+join recovery. See the [Phase 6 traces](../src/ortheon/features/execution/Traces.md#phase-6-verification).

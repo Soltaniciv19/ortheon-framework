@@ -2,7 +2,7 @@
 
 from threading import Lock
 
-from ortheon.core.contracts.run import EventDraft, StoredRun, WorkflowRun
+from ortheon.core.contracts.run import EventDraft, EventPage, StoredRun, WorkflowRun
 from ortheon.core.errors import RunNotFound
 from ortheon.features.execution._connectors.commit_records import prepare_commit
 
@@ -34,3 +34,7 @@ class InMemoryRunStore:
                 return self._runs[run_id]
             except KeyError as exc:
                 raise RunNotFound(f"Run not found: {run_id}") from exc
+
+    async def read_events(self, run_id: str, *, after: int, limit: int) -> EventPage:
+        stored = await self.get(run_id)
+        return EventPage(stored.events[after : after + limit], stored.events[-1])
