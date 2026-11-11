@@ -38,6 +38,8 @@ A developer should be able to define a typed workflow or an LLM agent, run it lo
 | Advanced evals | Opt-in LLM-as-judge, then offline suites and regression comparisons | **Phase 3+** |
 | Visual UI | Self-hosted trace/workflow dashboard | **Later** |
 
+See [current implementation status](#current-implementation-status) for what is implemented and what remains open for each requirement.
+
 **Non-goals for v0.1:** Implement every LangChain integration, a proprietary hosted service, microservices, a fully distributed scheduler, unrestricted autonomous code execution, or exactly-once external side effects.
 
 “MVP” spans implementation Phases 1–3 below. Phase 1 alone is the in-memory graph runtime; it does not promise restart durability, agents or approvals.
@@ -314,6 +316,8 @@ Design `ContextStrategy` as a pluggable policy (e.g. `SlidingWindow`, `SummaryTh
 
 ## 8. Evaluation and Observability Out of the Box
 
+This section describes the target design. See [current implementation status](#current-implementation-status) for the evaluation and observability features available today.
+
 ### Evaluation
 
 - **Synchronous deterministic gates**: input/output schemas, preconditions, postconditions, budget and policy checks; can block a node from completing.
@@ -498,7 +502,28 @@ finally:
 
 ## 12. Implementation Sequence and Acceptance Gates
 
-**Work in feature-aligned vertical slices. Each slice must have runnable examples, unit tests, `README.md`, `Map.md`, and honest `Traces.md` evidence.** The initial repository had no implementation. Current behavior and actual verification belong in the [runtime contract](__Docs__/runtime-contract.md) and [execution traces](src/ortheon/features/execution/Traces.md); this roadmap does not establish test results.
+**Work in feature-aligned vertical slices. Each slice must have runnable examples, unit tests, `README.md`, `Map.md`, and honest `Traces.md` evidence.** See the [runtime contract](__Docs__/runtime-contract.md) for execution semantics and the [execution traces](src/ortheon/features/execution/Traces.md) for feature-level verification.
+
+### Current implementation status
+
+The repository has working runtime slices through Phase 6. Evaluation, observability, reliability, and developer UX remain partial.
+
+| Area | Status | Implemented behavior and remaining gaps |
+|---|---|---|
+| Workflow orchestration | **Implemented** | Typed nodes, directed edges, conditional routing, explicit run, node, and attempt states, and compile-time graph validation. The compiler also supports bounded loops and structured parallel groups. [Compiler](src/ortheon/features/execution/compiler.py) |
+| Agent runtime | **Implemented** | The async, provider-neutral model/tool loop authorizes tools, validates arguments and results, and commits evidence events. Applications supply a model adapter. Run events can stream over SSE. Model token streaming is unimplemented. [Agent runtime](src/ortheon/features/agents/README.md) |
+| Checkpointing | **Implemented** | SQLite and PostgreSQL persist workflow state and completed outputs. Resume preserves committed work, replays interrupted pure work, and pauses when an external effect is uncertain. [Recovery contract](__Docs__/runtime-contract.md#6-recovery-and-effect-boundaries) |
+| Context management | **Implemented** | The context policy preserves the prompt, instructions, tool schemas, and recent paired tool exchanges. It compacts older exchanges and supports optional summarization and input token limits through an injected counter. [Context policy](src/ortheon/features/agents/context.py) |
+| Evaluation | **Partial** | The engine enforces schema validation and deterministic node preconditions and postconditions. The run evaluation API and built-in evaluation suite remain unimplemented. |
+| Observability | **Partial** | Structured events correlate by run, node, and attempt ID. The SDK supports local inspection and paged event reads. Separate trace IDs and an OpenTelemetry exporter remain unimplemented. [Event records](src/ortheon/core/contracts/run.py) |
+| Reliability | **Partial** | Timeouts, cancellation, failure codes, safe replay, and broker redelivery are implemented. Tools receive invocation IDs for application-owned reconciliation. Configurable node retries and framework-managed idempotency remain unimplemented. [Failure and cancellation contract](__Docs__/runtime-contract.md#7-cancellation-timeouts-and-failures) |
+| Developer UX | **Partial** | The project provides a public Python SDK, specific errors, and runnable starter examples. A packaged CLI remains unimplemented. [Examples](examples/) |
+| FastAPI | **Implemented** | The optional REST host starts, inspects, cancels, and resumes runs, with application-supplied authorization and reconnectable SSE for committed run events. [FastAPI host](src/ortheon/hosts/fastapi/README.md) |
+| Queues & workers | **Implemented** | The RabbitMQ adapter, relay, and worker support redelivery and worker crash recovery. One worker holds a valid lease for a run at a time. [Distributed execution](src/ortheon/features/distributed/README.md) |
+| Production persistence | **Implemented** | PostgreSQL commits workflow state, checkpoints, and events atomically. A transactional dispatch outbox coordinates publication, and lease checks prevent stale workers from committing. [PostgreSQL store](src/ortheon/features/execution/_connectors/postgres_run_store.py) |
+| Multi-agent orchestration | **Implemented within structured graphs** | Agents run as isolated branch nodes with per-agent limits, run-level attempt and concurrency caps, and deterministic fan-in. Branches execute in the same process or worker. [Advanced graph contract](__Docs__/runtime-contract.md#11-advanced-graphs-and-multi-agent-workflows) |
+| Advanced evals | **Not implemented** | LLM-as-judge, offline evaluation suites, and regression comparisons remain roadmap items. |
+| Visual UI | **Not implemented** | The self-hosted trace and workflow dashboard remains a roadmap item. |
 
 ### Phase 0 — Bootstrap (implemented)
 
@@ -535,11 +560,11 @@ finally:
 - Acknowledge admitted work after initial commit or checkpoint load. Inspect committed metadata and stream ordered lifecycle events with a reconnect cursor.
 - Acceptance: create/cancel/inspect/reconnect to a run over HTTP without embedding runtime logic in API handlers.
 
-### Phase 5 — Distributed execution (implemented, service verification pending)
+### Phase 5 — Distributed execution (implemented)
 
 - Use PostgreSQL for atomic checkpoints, a dispatch outbox, and fenced worker leases. Deliver run UUIDs through RabbitMQ and resume through the existing engine.
 - Acceptance: kill a worker mid-run; completed work remains committed, pending work resumes, duplicate delivery does not produce duplicate committed node transitions; test uncertain external side effects separately.
-- [Verification](src/ortheon/features/distributed/Traces.md) records executed checks and the PostgreSQL/RabbitMQ acceptance tests configured for CI.
+- The [full-suite verification](#current-verification) passed against PostgreSQL and RabbitMQ. The [distributed traces](src/ortheon/features/distributed/Traces.md) describe the acceptance scenarios.
 
 ### Phase 6 — Advanced graphs and multi-agent workflows (implemented)
 
@@ -547,6 +572,17 @@ finally:
 - Reduce outputs and state in declaration order. Bound attempt starts and branch concurrency per run.
 - Compose ordinary agent nodes as isolated subagents. Branch attempts and evidence appear in one run trace.
 - [Verification](src/ortheon/features/execution/Traces.md#phase-6-verification) records loop, merge, cancellation, and recovery checks.
+
+### Current verification
+
+The November 11, 2026 audit of `14cb647` ran locally on Python 3.14.4 with the locked extras and temporary PostgreSQL 17 and RabbitMQ 4 containers. The service tests used `psycopg-binary==3.3.8` to provide the PostgreSQL client library.
+
+| Check | Observed result |
+|---|---|
+| Full pytest suite with both services | **182 passed.** Service tests covered transactional rollback, competing claims and lease takeover, remote cancellation, worker crash recovery, duplicate delivery, and uncertain external effects. [Service tests](tests/features/distributed/test_services.py) |
+| Basic workflow, SQLite, agent tools, and parallel agents examples | All four ran successfully. |
+| Ruff lint and format | Both passed. |
+| Strict mypy | **13 errors across four files**, covering execution code and agent tool typing in tests and an example. |
 
 ### Quality bar (all phases)
 
