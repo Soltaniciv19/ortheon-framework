@@ -1,0 +1,188 @@
+"""Immutable workflow definitions and typed handler contracts."""
+
+from collections.abc import Awaitable, Callable, Mapping
+from copy import deepcopy
+from dataclasses import dataclass, field
+from enum import StrEnum
+from types import MappingProxyType
+from typing import Protocol, cast
+
+from pydantic import ValidationError
+
+from ortheon.core.contracts.values import (
+    JsonValue,
+    validate_value,
+)
+from ortheon.core.errors import (
+    ContractError,
+    InputValidationError,
+    OutputValidationError,
+    RoutingError,
+)
+
+
+class Effect(StrEnum):
+    """Declared external-effect behavior; this slice supports pure handlers only."""
+
+    PURE = "pure"
+
+
+@dataclass(frozen=True, slots=True)
+class ExecutionContext:
+    """Invocation identity and an isolated snapshot of committed workflow state."""
+
+    run_id: str
+    node_id: str
+    attempt_id: str
+    state: Mapping[str, JsonValue]
+
+
+@dataclass(frozen=True, slots=True)
+class NodeResult[T]:
+    """Candidate output and declared top-level state replacements, pending validation."""
+
+    output: T
+    state_updates: Mapping[str, JsonValue] = field(default_factory=dict)
+
+
+class NodeSpec(Protocol):
+    """Type-erased boundary for a graph containing differently typed nodes."""
+
+    @property
+    def id(self) -> str: ...
+
+    @property
+    def input_schema(self) -> object: ...
+
+    @property
+    def output_schema(self) -> object: ...
+
+    @property
+    def effect(self) -> Effect: ...
+
+    @property
+    def timeout(self) -> float | None: ...
+
+    @property
+    def successors(self) -> tuple[str, ...]: ...
+
+    @property
+    def state_keys(self) -> frozenset[str]: ...
+
+    @property
+    def handler(self) -> object: ...
+
+    @property
+    def router(self) -> object: ...
+
+    @property
+    def preconditions(self) -> tuple[object, ...]: ...
+
+    @property
+    def postconditions(self) -> tuple[object, ...]: ...
+
+    def validate_input(self, value: object) -> object: ...
+
+    def check_preconditions(self, value: object) -> None: ...
+
+    async def invoke(self, value: object, context: ExecutionContext) -> NodeResult[object]: ...
+
+    def validate_output(self, value: object) -> object: ...
+
+    def check_postconditions(self, value: object) -> None: ...
+
+    def select_successor(self, value: object) -> str | None: ...
+
+
+@dataclass(frozen=True, slots=True)
+class Node[I, O]:
+    """An async, pure operation with strict schemas and optional deterministic gates.
+
+    A router selects one of ``successors``. Without a router, exactly one successor
+    is allowed for nonterminal nodes. ``effect`` is a caller assertion, not a sandbox.
+    """
+
+    id: str
+    handler: Callable[[I, ExecutionContext], Awaitable[NodeResult[O]]]
+    input_schema: type[I]
+    output_schema: type[O]
+    effect: Effect = field(default=Effect.PURE, kw_only=True)
+    timeout: float | None = field(default=None, kw_only=True)
+    successors: tuple[str, ...] = field(default=(), kw_only=True)
+    router: Callable[[O], str] | None = field(default=None, kw_only=True)
+    preconditions: tuple[Callable[[I], bool], ...] = field(default=(), kw_only=True)
+    postconditions: tuple[Callable[[O], bool], ...] = field(default=(), kw_only=True)
+    state_keys: frozenset[str] = field(default=frozenset(), kw_only=True)
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "successors", tuple(self.successors))
+        object.__setattr__(self, "preconditions", tuple(self.preconditions))
+        object.__setattr__(self, "postconditions", tuple(self.postconditions))
+        object.__setattr__(self, "state_keys", frozenset(self.state_keys))
+
+    def validate_input(self, value: object) -> object:
+        """Validate node input without accepting coercions."""
+        try:
+            return validate_value(self.input_schema, value)
+        except ValidationError as exc:
+            raise InputValidationError(f"Input validation failed for node {self.id!r}.") from exc
+
+    def check_preconditions(self, value: object) -> None:
+        """Apply input gates without allowing callbacks to mutate handler input."""
+        for condition in self.preconditions:
+            if condition(cast(I, deepcopy(value))) is not True:
+                raise ContractError(f"Precondition failed for node {self.id!r}.")
+
+    async def invoke(self, value: object, context: ExecutionContext) -> NodeResult[object]:
+        """Invoke the handler after the engine has validated its input."""
+        return cast(NodeResult[object], await self.handler(cast(I, value), context))
+
+    def validate_output(self, value: object) -> object:
+        """Validate a handler candidate before any successful state transition."""
+        try:
+            return validate_value(self.output_schema, value)
+        except ValidationError as exc:
+            raise OutputValidationError(f"Output validation failed for node {self.id!r}.") from exc
+
+    def check_postconditions(self, value: object) -> None:
+        """Apply output gates to detached values, preserving the validated candidate."""
+        for condition in self.postconditions:
+            if condition(cast(O, deepcopy(value))) is not True:
+                raise ContractError(f"Postcondition failed for node {self.id!r}.")
+
+    def select_successor(self, value: object) -> str | None:
+        """Choose one declared successor; terminal nodes have no successor."""
+        if self.router is None:
+            return self.successors[0] if self.successors else None
+        selected = self.router(cast(O, deepcopy(value)))
+        if selected not in self.successors:
+            raise RoutingError(f"Router selected an undeclared successor for node {self.id!r}.")
+        return selected
+
+
+@dataclass(frozen=True, slots=True)
+class Workflow:
+    """A versioned single-entry graph; compilation rejects cycles and parallel fan-out."""
+
+    id: str
+    nodes: tuple[NodeSpec, ...]
+    entry: str
+    terminals: frozenset[str]
+    input_schema: type[object]
+    version: str = "1"
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "nodes", tuple(self.nodes))
+        object.__setattr__(self, "terminals", frozenset(self.terminals))
+
+
+@dataclass(frozen=True, slots=True)
+class CompiledWorkflow:
+    """Validated graph and structural fingerprint; callable code is versioned by its author."""
+
+    workflow: Workflow
+    nodes: Mapping[str, NodeSpec]
+    fingerprint: str
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "nodes", MappingProxyType(dict(self.nodes)))
