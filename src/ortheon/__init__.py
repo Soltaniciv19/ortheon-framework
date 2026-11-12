@@ -1,4 +1,4 @@
-"""Small public SDK for typed local workflows and agents."""
+"""Public SDK for typed workflows, agents, and evaluation."""
 
 from ortheon.core.contracts.run import (
     AttemptEvidence,
@@ -8,6 +8,7 @@ from ortheon.core.contracts.run import (
     FailureCode,
     NodeStatus,
     RunStatus,
+    StoredRun,
 )
 from ortheon.core.contracts.workflow import (
     Effect,
@@ -46,6 +47,30 @@ from ortheon.features.agents.messages import (
     ToolExchange,
 )
 from ortheon.features.agents.tools import Tool, ToolInvocation
+from ortheon.features.evaluation.checks import (
+    RunCheck,
+    expect_node_status,
+    expect_output,
+    expect_status,
+    expect_tool_success,
+)
+from ortheon.features.evaluation.run import (
+    CheckResult,
+    EvaluationError,
+    EvaluationReport,
+    JudgeRequest,
+    JudgeResult,
+    ModelJudge,
+    evaluate_run,
+)
+from ortheon.features.evaluation.suite import (
+    CaseReport,
+    EvaluationCase,
+    EvaluationRegression,
+    SuiteReport,
+    compare_suites,
+    evaluate_suite,
+)
 from ortheon.features.execution.compiler import compile_workflow
 from ortheon.features.execution.service import OrtheonRuntime, RunResult
 from ortheon.hosts.sdk.composition import local_runtime, sqlite_runtime
@@ -56,8 +81,14 @@ __all__ = [
     "AgentLimits",
     "AttemptEvidence",
     "AttemptStatus",
+    "CaseReport",
+    "CheckResult",
     "ContextPolicy",
     "Effect",
+    "EvaluationCase",
+    "EvaluationError",
+    "EvaluationRegression",
+    "EvaluationReport",
     "EventKind",
     "EvidenceKind",
     "ExecutionContext",
@@ -65,7 +96,10 @@ __all__ = [
     "FinalAnswer",
     "GraphValidationError",
     "InputValidationError",
+    "JudgeRequest",
+    "JudgeResult",
     "Loop",
+    "ModelJudge",
     "ModelProvider",
     "ModelRequest",
     "ModelResponse",
@@ -78,6 +112,7 @@ __all__ = [
     "PersistenceError",
     "RecoveryError",
     "RevisionConflict",
+    "RunCheck",
     "RunExecutionError",
     "RunLimits",
     "RunNotFound",
@@ -86,6 +121,8 @@ __all__ = [
     "RuntimeClosedError",
     "StateTransitionError",
     "StoreOwnershipError",
+    "StoredRun",
+    "SuiteReport",
     "Tool",
     "ToolCall",
     "ToolDescription",
@@ -93,7 +130,14 @@ __all__ = [
     "ToolInvocation",
     "UncertainEffectError",
     "Workflow",
+    "compare_suites",
     "compile_workflow",
+    "evaluate_run",
+    "evaluate_suite",
+    "expect_node_status",
+    "expect_output",
+    "expect_status",
+    "expect_tool_success",
     "local_runtime",
     "sqlite_runtime",
 ]

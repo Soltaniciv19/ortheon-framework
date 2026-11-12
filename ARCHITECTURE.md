@@ -1,13 +1,13 @@
 # Ortheon — Architecture (Nomad-Inspired, Feature-First)
 
-> **Status:** The runtime contract defines implemented scope through Phase 6.\
-> **Last reviewed:** 2026-11-11  
+> **Status:** The runtime contract covers Phases 1–6 and the evaluation slice.\
+> **Last reviewed:** 2026-11-12\
 > **Audience:** Human maintainers, Codex/Claude and other coding agents, contributors  
 > **Language:** Python 3.14+  
 > **Principle:** **Build agents, not infrastructure. Preserve the reasons, not just the code.**  
 > **Approach:** Nomad-inspired five pillars + explicit runtime correctness contracts + pragmatic ports/adapters.
 
-**Authority and current scope:** This file defines module organization and the roadmap. [The runtime contract](__Docs__/runtime-contract.md) defines execution and recovery semantics. [ADRs](__Docs__/adr/) record the initial runtime, SQLite recovery, agent evidence, HTTP delivery, distributed execution, and advanced graph decisions.
+**Authority and current scope:** This file defines module organization and the roadmap. [The runtime contract](__Docs__/runtime-contract.md) defines execution, recovery, and evaluation semantics. [ADRs](__Docs__/adr/) record the runtime decisions.
 
 **Attribution:** Organizational concepts are adapted from [RikhoDev/NomadArchitecture](https://github.com/RikhoDev/NomadArchitecture) (main branch, reviewed 2026-11-11), especially its [README](https://github.com/RikhoDev/NomadArchitecture/blob/main/README.md), [Worldview](https://github.com/RikhoDev/NomadArchitecture/blob/main/Worldview.md), and [FEATURE_TEMPLATE](https://github.com/RikhoDev/NomadArchitecture/blob/main/FEATURE_TEMPLATE.md). NomadArchitecture is an experimental approach, not a proven universal standard. Ortheon adapts its ideas to Python and a stateful agent runtime; it does not claim to be a drop-in implementation.
 
@@ -103,7 +103,8 @@ flowchart TB
     EXEC --> CORE[Core: Contracts + State guards]
     AGENT --> CORE
     EXEC --> CONTEXT[Feature: Context]
-    EXEC --> EVAL[Feature: Evaluation]
+    COMPOSE --> EVAL[Feature: Evaluation]
+    EVAL --> CORE
     EXEC --> SECURITY[Feature: Security]
     EXEC --> EVENTS[Feature: Observability]
     EXEC --> STORE[Feature connector: atomic RunStore]
@@ -126,7 +127,7 @@ This diagram shows behavior-level interactions. **In code**, cross-feature coupl
 | Local persistence connectors | `features/execution/_connectors/` | In-memory + SQLite implementations of **one atomic RunStore**; PostgreSQL later | Independent writable event/checkpoint stores or domain transition policy |
 | LLM agent loop | `features/agents/` | Provider-neutral messages, model/tool loop, tool schemas and tool evidence handling | Vendor-specific HTTP or bypassing execution commits |
 | Context | `features/context/` | Token budgeting, summarization/compaction, protected segments | Canonical run state or trusting model summaries as outcomes |
-| Evaluation | `features/evaluation/` | Deterministic gates, run evaluations, optional model judges | Unreviewed mutations of completed run state |
+| Evaluation | `features/evaluation/` | Deterministic run checks, optional model judges, offline suites, and regression reports | Workflow lifecycle transitions and store writes |
 | Observability | `features/observability/` | Event projection, trace/metrics APIs, redaction policy | Authoritative workflow state commits |
 | Security | `features/security/` | Tool authorization, approvals, budgets, isolation policies | Secret-laden logs or unrestricted tool execution |
 | Optional shared mechanisms | `foundations/` | Generalized serialization, telemetry utilities, retry primitives *after demonstrated reuse* | Feature policies or lifecycle decisions |
@@ -316,14 +317,14 @@ Design `ContextStrategy` as a pluggable policy (e.g. `SlidingWindow`, `SummaryTh
 
 ## 8. Evaluation and Observability Out of the Box
 
-This section describes the target design. See [current implementation status](#current-implementation-status) for the evaluation and observability features available today.
+See [current implementation status](#current-implementation-status) for the scope of observability.
 
 ### Evaluation
 
-- **Synchronous deterministic gates**: input/output schemas, preconditions, postconditions, budget and policy checks; can block a node from completing.
-- **Asynchronous / sampled evaluations**: output quality, groundedness, usefulness; should not retroactively overwrite a committed execution result without an explicit separate policy.
-- **Opt-in model judges**: require an explicitly configured evaluator model and report scores with rubric version, run ID, evidence and uncertainty. They are assessments, not proofs.
-- **Offline regression suites** (later): fixed examples and expected assertions, test multiple provider/prompt/context configurations; run locally and in CI.
+- The engine applies input/output schemas, conditions, budgets, and policy checks during execution.
+- `evaluate_run` accepts an inspected terminal run and reports deterministic checks against its committed status, output, node states, and tool receipts. Applications choose which runs to evaluate.
+- `ModelJudge` calls an explicitly configured async evaluator with a versioned rubric and application-selected evidence. The report ties its score, uncertainty, and evidence references to the evaluated run revision. Evaluation has read-only access to the run.
+- `evaluate_suite` executes fixed cases through the runtime. `compare_suites` compares workflows configured with different providers, prompts, or context policies using the same cases and checks. See the [evaluation guide](src/ortheon/features/evaluation/README.md).
 
 ### Observability
 
@@ -332,7 +333,7 @@ Emit typed events such as:
 ```text
 RunStarted, NodeScheduled, NodeAttemptStarted, ModelCallStarted,
 ModelCallCompleted, ToolCallStarted, ToolCallCompleted,
-ContextCompacted, CheckpointSaved, EvaluationFinished,
+ContextCompacted, CheckpointSaved,
 NodeCompleted, NodeFailed, RunPaused, RunCompleted, RunFailed
 ```
 
@@ -506,7 +507,7 @@ finally:
 
 ### Current implementation status
 
-The repository has working runtime slices through Phase 6. Evaluation, observability, reliability, and developer UX remain partial.
+The repository has working runtime slices through Phase 6 and an evaluation slice. Observability, reliability, and developer UX remain partial.
 
 | Area | Status | Implemented behavior and remaining gaps |
 |---|---|---|
@@ -514,7 +515,7 @@ The repository has working runtime slices through Phase 6. Evaluation, observabi
 | Agent runtime | **Implemented** | The async, provider-neutral model/tool loop authorizes tools, validates arguments and results, and commits evidence events. Applications supply a model adapter. Run events can stream over SSE. Model token streaming is unimplemented. [Agent runtime](src/ortheon/features/agents/README.md) |
 | Checkpointing | **Implemented** | SQLite and PostgreSQL persist workflow state and completed outputs. Resume preserves committed work, replays interrupted pure work, and pauses when an external effect is uncertain. [Recovery contract](__Docs__/runtime-contract.md#6-recovery-and-effect-boundaries) |
 | Context management | **Implemented** | The context policy preserves the prompt, instructions, tool schemas, and recent paired tool exchanges. It compacts older exchanges and supports optional summarization and input token limits through an injected counter. [Context policy](src/ortheon/features/agents/context.py) |
-| Evaluation | **Partial** | The engine enforces schema validation and deterministic node preconditions and postconditions. The run evaluation API and built-in evaluation suite remain unimplemented. |
+| Evaluation | **Implemented** | The engine enforces schema and node gates. The SDK evaluates committed terminal runs with built-in deterministic checks and application predicates. [Evaluation guide](src/ortheon/features/evaluation/README.md) |
 | Observability | **Partial** | Structured events correlate by run, node, and attempt ID. The SDK supports local inspection and paged event reads. Separate trace IDs and an OpenTelemetry exporter remain unimplemented. [Event records](src/ortheon/core/contracts/run.py) |
 | Reliability | **Partial** | Timeouts, cancellation, failure codes, safe replay, and broker redelivery are implemented. Tools receive invocation IDs for application-owned reconciliation. Configurable node retries and framework-managed idempotency remain unimplemented. [Failure and cancellation contract](__Docs__/runtime-contract.md#7-cancellation-timeouts-and-failures) |
 | Developer UX | **Partial** | The project provides a public Python SDK, specific errors, and runnable starter examples. A packaged CLI remains unimplemented. [Examples](examples/) |
@@ -522,7 +523,7 @@ The repository has working runtime slices through Phase 6. Evaluation, observabi
 | Queues & workers | **Implemented** | The RabbitMQ adapter, relay, and worker support redelivery and worker crash recovery. One worker holds a valid lease for a run at a time. [Distributed execution](src/ortheon/features/distributed/README.md) |
 | Production persistence | **Implemented** | PostgreSQL commits workflow state, checkpoints, and events atomically. A transactional dispatch outbox coordinates publication, and lease checks prevent stale workers from committing. [PostgreSQL store](src/ortheon/features/execution/_connectors/postgres_run_store.py) |
 | Multi-agent orchestration | **Implemented within structured graphs** | Agents run as isolated branch nodes with per-agent limits, run-level attempt and concurrency caps, and deterministic fan-in. Branches execute in the same process or worker. [Advanced graph contract](__Docs__/runtime-contract.md#11-advanced-graphs-and-multi-agent-workflows) |
-| Advanced evals | **Not implemented** | LLM-as-judge, offline evaluation suites, and regression comparisons remain roadmap items. |
+| Advanced evals | **Implemented** | Applications can supply a model judge and selected evidence, run offline suites against workflow variants, and compare compatible reports for regressions. [Evaluation contract](__Docs__/runtime-contract.md#13-evaluation) |
 | Visual UI | **Not implemented** | The self-hosted trace and workflow dashboard remains a roadmap item. |
 
 ### Phase 0 — Bootstrap (implemented)
@@ -551,7 +552,7 @@ The repository has working runtime slices through Phase 6. Evaluation, observabi
 
 - Add a provider-neutral model/tool loop as an ordinary engine-owned node, with authorization, schema validation, bounded execution, and an effect journal.
 - Add context budgets, optional summarization, paired exchange compaction, and journal inspection.
-- Keep deterministic node gates in the execution lifecycle. Expanded evaluation, CLI inspection, model judges, and telemetry exporters are separate slices.
+- Keep deterministic node gates in the execution lifecycle. Run evaluation and model judges are covered by the evaluation slice.
 - Acceptance: tool success comes from verified execution evidence; compaction cannot change authoritative state; invalid tool calls fail safely; all agent work uses the graph lifecycle.
 
 ### Phase 4 — Optional FastAPI integration (implemented)
@@ -573,7 +574,16 @@ The repository has working runtime slices through Phase 6. Evaluation, observabi
 - Compose ordinary agent nodes as isolated subagents. Branch attempts and evidence appear in one run trace.
 - [Verification](src/ortheon/features/execution/Traces.md#phase-6-verification) records loop, merge, cancellation, and recovery checks.
 
+### Evaluation slice (implemented)
+
+- Evaluate terminal runs from their committed snapshots. Distinguish a committed output from a rejected candidate, and a committed tool receipt from a model claim.
+- Validate opt-in judge scores and evidence references under a cooperative deadline. Correlate the assessment with its rubric version and run revision.
+- Run fixed cases through the existing runtime, including cases that expect a committed workflow failure. Compare matching cases and checks across workflow variants.
+- Acceptance requires a runnable example and tests for read-only evaluation after SQLite reopen, malformed judge responses, cancellation, and detection of regressions. See the [evaluation traces](src/ortheon/features/evaluation/Traces.md).
+
 ### Current verification
+
+The November 12, 2026 evaluation verification ran on Python 3.14.7. The local suite reported 200 passes and four service-dependent skips. The evaluation example ran from source and from the built wheel. See the [evaluation traces](src/ortheon/features/evaluation/Traces.md).
 
 The November 11, 2026 audit of `14cb647` ran locally on Python 3.14.4 with the locked extras and temporary PostgreSQL 17 and RabbitMQ 4 containers. The service tests used `psycopg-binary==3.3.8` to provide the PostgreSQL client library.
 

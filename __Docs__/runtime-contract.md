@@ -1,20 +1,22 @@
 # Ortheon runtime contract
 
-Status: Adopted for Phases 1–6.\
+Status: Adopted for Phases 1–6 and the evaluation slice.\
 Author: Codex.\
-Date: 2026-11-11.  
+Date: 2026-11-12.\
 Owner: Execution feature maintainers.
 
 This document defines local and distributed runtime semantics.
 [ARCHITECTURE.md](../ARCHITECTURE.md) describes the larger target.
 See [ADR 0001](adr/0001-initial-runtime.md), [ADR 0002](adr/0002-sqlite-recovery.md),
 [ADR 0003](adr/0003-agent-evidence.md), [ADR 0004](adr/0004-fastapi-host.md),
-[ADR 0005](adr/0005-distributed-execution.md), and
-[ADR 0006](adr/0006-bounded-workflow-graphs.md).
+[ADR 0005](adr/0005-distributed-execution.md),
+[ADR 0006](adr/0006-bounded-workflow-graphs.md), and
+[ADR 0007](adr/0007-read-only-evaluation.md).
 See verification for [execution](../src/ortheon/features/execution/Traces.md),
 [agents](../src/ortheon/features/agents/Traces.md),
-[FastAPI](../src/ortheon/hosts/fastapi/Traces.md), and
-[distributed execution](../src/ortheon/features/distributed/Traces.md).
+[FastAPI](../src/ortheon/hosts/fastapi/Traces.md),
+[distributed execution](../src/ortheon/features/distributed/Traces.md), and
+[evaluation](../src/ortheon/features/evaluation/Traces.md).
 
 ## 1. Scope and authority
 
@@ -109,6 +111,9 @@ returns an ordered page strictly after the given sequence plus the latest
 committed event from the same read. Built-in stores provide paged reads.
 Existing injected stores can supply the optional `RunEventReader` capability
 or continue to implement `get`, from which the runtime projects the page.
+
+Pass the result of `inspect` to `evaluate_run` after the run reaches a terminal
+state. [Section 13](#13-evaluation) defines this read-only API and offline suites.
 
 ## 4. State machines and guards
 
@@ -409,3 +414,39 @@ duplicate RabbitMQ delivery, and uncertain external effects.
 Phase 6 tests cover loop exits and exhaustion, declaration-ordered joins,
 attempt budgets, sibling cleanup, per-agent evidence, and atomic branch and
 join recovery. See the [Phase 6 traces](../src/ortheon/features/execution/Traces.md#phase-6-verification).
+
+## 13. Evaluation
+
+`evaluate_run(stored_run, checks)` accepts a `StoredRun` returned by inspection
+for a completed, failed, or cancelled run. The report records the run ID,
+workflow ID and version, revision, and one result per check in declaration
+order. Every check must have a distinct nonempty name. A false check is recorded
+and later checks still run. A synchronous custom check must be short and
+nonblocking and return a `bool`. Invalid configuration or an evaluator error
+aborts the evaluation. Caller cancellation propagates.
+
+Output checks compare canonical committed JSON. An absent output and a
+committed `null` differ. Node checks address exact invocation IDs, including
+loop suffixes. Tool checks require a `TOOL_SUCCEEDED` record with matching named
+`TOOL_INTENT` in the same attempt. That receipt remains available even when a
+later workflow gate fails. The report has no effect on the checkpoint,
+workflow outcome, or lifecycle events.
+
+`ModelJudge` uses an explicit async adapter and a caller-selected mapping of
+evidence IDs to text. Its cooperative deadline covers the adapter call. The
+adapter returns a score and uncertainty from 0 to 1 and cites one or more
+distinct supplied IDs. The report records the rubric version, minimum score,
+assessment, and cited IDs. It omits the evidence text. A score at or above the
+configured threshold passes. The application controls what is sent, the
+provider it contacts, and where reports are retained.
+
+`evaluate_suite(runtime, workflow, cases)` runs fixed input fixtures in
+declaration order with a fresh run ID per case. Each fixture is copied before
+admission. A `RunExecutionError` for that run still allows assertions against
+the committed failure. Admission errors, persistence errors, cancellation, and
+evaluator errors abort the suite. `compare_suites` matches case and check names
+and requires matching judge rubric versions and minimum scores. Use the same
+fixture and assertion definitions across workflow variants. A deterministic
+pass turning into a failure or a decrease in judge score is a regression.
+See the [evaluation guide](../src/ortheon/features/evaluation/README.md) and
+[evaluation traces](../src/ortheon/features/evaluation/Traces.md).

@@ -33,6 +33,9 @@ Model turns, tool intent, and tool outcomes append to the active attempt
 through the same atomic store. Evidence stays available for failed, cancelled,
 and paused runs.
 
+Pass the inspected terminal run to `evaluate_run` to check its committed
+output, node states, or tool receipts. [Evaluation guide](../evaluation/README.md)
+
 Cancellation and deadlines are cooperative. Handlers and synchronous validation
 callbacks must keep the event loop responsive. Runtime instances own their tasks
 and belong to one event loop.

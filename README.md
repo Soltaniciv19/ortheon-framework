@@ -1,8 +1,9 @@
 # Ortheon
 
 Python 3.14+ typed workflows and provider-neutral agents with guarded execution,
-atomic checkpoints, and optional SQLite or PostgreSQL recovery. The local
-examples run without network services or model credentials.
+atomic checkpoints, and evaluation of committed runs. SQLite and PostgreSQL
+provide optional recovery. The local examples run without network services or
+model credentials.
 
 ## Install and run
 
@@ -14,6 +15,7 @@ uv run python examples/basic_workflow.py
 uv run python examples/sqlite_workflow.py
 uv run python examples/agent_with_tools.py
 uv run python examples/parallel_agents.py
+uv run python examples/evaluate_workflow.py
 ```
 
 Or install the runtime with an existing Python 3.14+ interpreter:
@@ -146,6 +148,20 @@ candidate exists, the runtime can validate it after restart.
 
 [Agent usage](src/ortheon/features/agents/README.md) · [Agent evidence](src/ortheon/features/agents/Traces.md)
 
+## Evaluation
+
+Use `evaluate_run(await runtime.inspect(run_id), checks)` to check a terminal
+run's committed output, status, node states, or tool receipts. Use `RunCheck`
+for custom assertions or `ModelJudge` to score selected evidence with an
+explicitly configured adapter. Reports refer to the run revision and leave
+its committed state and history intact.
+
+`evaluate_suite` runs named fixtures against one workflow configuration.
+Reuse the fixtures and checks with a second configuration, then pass both
+reports to `compare_suites` to find regressions.
+
+[Evaluation guide](src/ortheon/features/evaluation/README.md) · [Runnable example](examples/evaluate_workflow.py)
+
 ## Optional FastAPI host
 
 Install with `uv sync --locked --extra fastapi` or
@@ -184,8 +200,9 @@ uv build
 The checked-in lockfile records the tested dependency versions. The same checks
 are configured in [CI](.github/workflows/ci.yml). Actual local results and
 dependency versions are recorded in the [execution traces](src/ortheon/features/execution/Traces.md)
-and [agent traces](src/ortheon/features/agents/Traces.md), with HTTP and service
-coverage in the [FastAPI traces](src/ortheon/hosts/fastapi/Traces.md) and
+and the [agent traces](src/ortheon/features/agents/Traces.md). See also the
+[evaluation traces](src/ortheon/features/evaluation/Traces.md),
+[FastAPI traces](src/ortheon/hosts/fastapi/Traces.md), and
 [distributed traces](src/ortheon/features/distributed/Traces.md).
 
 ## Repository structure
@@ -202,6 +219,7 @@ src/ortheon/
 ├── features/
 │   ├── execution/             graph, lifecycle, and run stores
 │   ├── agents/                model/tool loop, schemas, and context policy
+│   ├── evaluation/            run checks, model judges, and regression suites
 │   └── distributed/           dispatch coordination and RabbitMQ
 └── hosts/
     ├── sdk/composition.py      local dependency wiring
@@ -227,5 +245,5 @@ and full event history per run. SQLite is for local files and one owner. Recover
 supports interrupted pure work and saved candidates. Reconciliation of uncertain
 external effects remains an application responsibility.
 
-The [runtime contract](__Docs__/runtime-contract.md) covers Phases 1–6.
+The [runtime contract](__Docs__/runtime-contract.md) covers Phases 1–6 and evaluation.
 The [architecture](ARCHITECTURE.md) also describes later extensions.
